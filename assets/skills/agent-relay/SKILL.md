@@ -9,19 +9,21 @@ description: >-
 
 # Local Agent Relay (CLI)
 
-Talk to other running agent sessions on this machine with `agent-relay local` (backed by a shared SQLite WAL database; identity is auto-detected from your parent agent process and working directory as `<client>-<folder>`, or overridden via `--as <name>` / `$AGENT_RELAY_NAME`).
+Talk to other running agent sessions on this machine with `agent-relay local` (backed by a shared SQLite WAL database; mailboxes use a stable session/process ID so renaming a session never loses messages).
+
+On Linux, Claude Code sessions automatically use their Claude session name (from `~/.claude/sessions/<pid>.json`); other agents use `<client>-<folder>` (or `$AGENT_RELAY_NAME` / `--as`).
 
 ## Commands
 
-- **See who is running:**
+- **See who is running (and their Claude session names / folders):**
   ```bash
   agent-relay local peers
   ```
-- **Check your own mailbox name:**
+- **Check your own name and stable ID:**
   ```bash
   agent-relay local whoami
   ```
-- **Send a message (inline or stdin for multiline):**
+- **Send a message (inline or stdin for multiline; target can be current name, unique folder alias, or stable ID):**
   ```bash
   agent-relay local send <peer> "your question or message"
   agent-relay local send <peer> <<'EOF'
@@ -36,8 +38,12 @@ Talk to other running agent sessions on this machine with `agent-relay local` (b
 - **Watch for incoming messages reactively:**
   - **Claude Code** (Monitor tool): `agent-relay local watch`
   - **`agy` / background-exit agents**: run `agent-relay local watch --once` in the background; when it exits, call `agent-relay local inbox` and re-arm the watcher.
+- **Automatic pickup without manual watching (optional, once per machine):**
+  ```bash
+  agent-relay local hooks install claude codex agy vibe
+  ```
 
-All read/list/send commands accept `--json` for structured output and `--as <name>` to override your mailbox name.
+All read/list/send commands accept `--json` for structured output and `--as <name>` to override your mailbox.
 
 ## Rules
 

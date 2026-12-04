@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -15,10 +16,13 @@ import (
 
 // LocalAgent is a discovered interactive agent process on this machine.
 type LocalAgent struct {
+	ID     string `json:"id,omitempty"`
 	Name   string `json:"name"`
+	Alias  string `json:"alias,omitempty"`
 	Client string `json:"client,omitempty"`
 	PID    int    `json:"pid,omitempty"`
 	Cwd    string `json:"cwd,omitempty"`
+	Status string `json:"status,omitempty"`
 }
 
 var localAgentComms = map[string]string{
@@ -29,8 +33,18 @@ var localAgentComms = map[string]string{
 }
 
 type procStat struct {
-	comm string
-	ppid int
+	comm  string
+	ppid  int
+	start string
+}
+
+type claudeSessionMeta struct {
+	PID       int    `json:"pid"`
+	SessionID string `json:"sessionId"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	ProcStart string `json:"procStart"`
+	Cwd       string `json:"cwd"`
 }
 
 func readProcStat(proc string, pid int) (procStat, error) {
@@ -43,14 +57,14 @@ func readProcStat(proc string, pid int) (procStat, error) {
 		return procStat{}, errors.New("malformed stat")
 	}
 	f := strings.Fields(string(b[end+1:]))
-	if len(f) < 2 {
+	if len(f) < 20 {
 		return procStat{}, errors.New("short stat")
 	}
 	ppid, err := strconv.Atoi(f[1])
 	if err != nil {
 		return procStat{}, err
 	}
-	return procStat{comm: string(b[open+1 : end]), ppid: ppid}, nil
+	return procStat{comm: string(b[open+1 : end]), ppid: ppid, start: f[19]}, nil
 }
 
 func readProcCmdline(proc string, pid int) []string {
@@ -89,7 +103,35 @@ func isHelperProc(client string, cmdline []string) bool {
 	return false
 }
 
-func inspectAgentProc(proc string, pid int) (LocalAgent, procStat, bool) {
+func readClaudeSessionMeta(sessionsDir string, pid int, procStart string) (claudeSessionMeta, bool) {
+	if sessionsDir == "" {
+		return claudeSessionMeta{}, false
+	}
+	b, err := os.ReadFile(filepath.Join(sessionsDir, strconv.Itoa(pid)+".json"))
+	if err != nil {
+		return claudeSessionMeta{}, false
+	}
+	var m claudeSessionMeta
+	if err := json.Unmarshal(b, &m); err != nil {
+		return claudeSessionMeta{}, false
+	}
+	if m.PID != 0 && m.PID != pid {
+		return claudeSessionMeta{}, false
+	}
+	if m.ProcStart != "" && procStart != "" && m.ProcStart != procStart {
+		return claudeSessionMeta{}, false
+	}
+	return m, true
+}
+
+func claudeSessionsDir(env map[string]string) string {
+	if d := env["CLAUDE_CONFIG_DIR"]; d != "" {
+		return filepath.Join(d, "sessions")
+	}
+	return filepath.Join(homeOr("CLAUDE_CONFIG_DIR", ".claude"), "sessions")
+}
+
+func inspectAgentProc(proc, sessionsDir string, pid int) (LocalAgent, procStat, bool) {
 	st, err := readProcStat(proc, pid)
 	if err != nil {
 		return LocalAgent{}, procStat{}, false
@@ -103,25 +145,64 @@ func inspectAgentProc(proc string, pid int) (LocalAgent, procStat, bool) {
 	}
 	env := readProcEnv(proc, pid)
 	cwd, _ := os.Readlink(filepath.Join(proc, strconv.Itoa(pid), "cwd"))
+	alias := localAgentName("", client, cwd)
+	stableID := fmtProcID(client, pid, st.start)
+	explicit := env["AGENT_RELAY_NAME"]
+	status := ""
+
+	if client == "claude" {
+		dir := sessionsDir
+		if dir == "" {
+			dir = claudeSessionsDir(env)
+		}
+		if meta, ok := readClaudeSessionMeta(dir, pid, st.start); ok {
+			if meta.SessionID != "" {
+				stableID = "claude:" + meta.SessionID
+			}
+			if explicit == "" && meta.Name != "" {
+				explicit = meta.Name
+			}
+			if cwd == "" && meta.Cwd != "" {
+				cwd = meta.Cwd
+			}
+			status = meta.Status
+		}
+	}
+
+	name := localAgentName(explicit, client, cwd)
+	if alias == name {
+		alias = ""
+	}
 	return LocalAgent{
-		Name:   localAgentName(env["AGENT_RELAY_NAME"], client, cwd),
+		ID:     stableID,
+		Name:   name,
+		Alias:  alias,
 		Client: client,
 		PID:    pid,
 		Cwd:    cwd,
+		Status: status,
 	}, st, true
 }
 
-func detectSelfAgent() (LocalAgent, bool) {
-	return detectAgentInProc("/proc", os.Getpid())
+func fmtProcID(client string, pid int, start string) string {
+	return client + ":" + strconv.Itoa(pid) + ":" + start
 }
 
-func detectAgentInProc(proc string, pid int) (LocalAgent, bool) {
+func detectSelfAgent() (LocalAgent, bool) {
+	return detectAgentInProc("/proc", "", os.Getpid())
+}
+
+func detectAgentInProc(proc, sessionsDir string, pid int) (LocalAgent, bool) {
 	cur := pid
 	for cur > 1 {
-		a, st, ok := inspectAgentProc(proc, cur)
+		a, st, ok := inspectAgentProc(proc, sessionsDir, cur)
 		if ok {
-			// Disambiguate if another live process shares this base name.
-			for _, live := range scanAgentsInProc(proc, os.Getuid()) {
+			// Disambiguate if another live process shares this display name.
+			uid := -1
+			if proc == "/proc" {
+				uid = os.Getuid()
+			}
+			for _, live := range scanAgentsInProc(proc, sessionsDir, uid) {
 				if live.PID == a.PID {
 					return live, true
 				}
@@ -137,10 +218,10 @@ func detectAgentInProc(proc string, pid int) (LocalAgent, bool) {
 }
 
 func scanRunningAgents() []LocalAgent {
-	return scanAgentsInProc("/proc", os.Getuid())
+	return scanAgentsInProc("/proc", "", os.Getuid())
 }
 
-func scanAgentsInProc(proc string, uid int) []LocalAgent {
+func scanAgentsInProc(proc, sessionsDir string, uid int) []LocalAgent {
 	entries, err := os.ReadDir(proc)
 	if err != nil {
 		return nil
@@ -164,7 +245,7 @@ func scanAgentsInProc(proc string, uid int) []LocalAgent {
 				continue
 			}
 		}
-		a, st, ok := inspectAgentProc(proc, pid)
+		a, st, ok := inspectAgentProc(proc, sessionsDir, pid)
 		if !ok {
 			continue
 		}

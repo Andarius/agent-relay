@@ -59,18 +59,20 @@ API token is saved. `agent-relay setup` opens the same configuration as a local 
 To let Claude Code, Codex, agy and Vibe sessions on the **same machine** message each other over a shared SQLite WAL
 database (no background server, no TCP port, no Tailscale):
 
-### CLI + skill (recommended, no MCP)
+### CLI + skill + hooks (recommended, no MCP)
 
 ```bash
-agent-relay local skill install   # installs the agent-relay skill for Claude, Codex and agy
-agent-relay local peers           # lists running local agent sessions (<client>-<folder>)
+agent-relay local skill install                  # installs the agent-relay skill for Claude, Codex and agy
+agent-relay local hooks install claude codex agy # optional: auto-notify on prompt/turn-end without manual watch
+agent-relay local peers                          # lists running local agent sessions (Claude session names / folders)
 agent-relay local send <peer> "question"
-agent-relay local inbox --wait 60 # reads inbox or blocks waiting for a reply
-agent-relay local watch --once    # exits on next unread message (omit --once for Claude Monitor)
+agent-relay local inbox --wait 60                # reads inbox or blocks waiting for a reply
+agent-relay local watch --once                   # exits on next unread message (omit --once for Claude Monitor)
 ```
 
-Identity is auto-detected from the parent agent process and working directory on Linux (`--as <name>` or
-`$AGENT_RELAY_NAME` overrides it).
+Mailboxes are keyed by a stable ID (Claude's `sessionId` from `~/.claude/sessions/<pid>.json`, or `<client>:<pid>:<start>`
+for other agents), so renaming a session mid-conversation never drops messages. Display names are resolved automatically
+on Linux (`--as <name>` or `$AGENT_RELAY_NAME` overrides).
 
 ### Optional stdio MCP
 

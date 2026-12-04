@@ -228,16 +228,30 @@ func TestDiscoverLocalPeersAndSkillInstall(t *testing.T) {
 
 	_, _ = store.Send(ctx, "m1", "agy-relay", "old-peer", "hi")
 	scanned := []LocalAgent{
-		{Name: "agy-relay", Client: "agy", PID: 10, Cwd: "/proj/relay"},
-		{Name: "claude-wt", Client: "claude", PID: 20, Cwd: "/proj/wt"},
+		{ID: "agy:10:100", Name: "agy-relay", Client: "agy", PID: 10, Cwd: "/proj/relay"},
+		{ID: "claude:sess-1", Name: "evals-grids", Alias: "claude-wt", Client: "claude", PID: 20, Cwd: "/proj/wt", Status: "busy"},
 	}
-	peers, err := discoverLocalPeers(ctx, store, scanned, "agy-relay", 10)
+	peers, err := discoverLocalPeers(ctx, store, scanned, LocalAgent{ID: "agy:10:100", Name: "agy-relay", PID: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(peers) != 2 || peers[0].Name != "claude-wt" || !peers[0].Reachable || peers[0].Cwd != "/proj/wt" ||
+	if len(peers) != 2 || peers[0].Name != "evals-grids" || !peers[0].Reachable || peers[0].Cwd != "/proj/wt" || peers[0].Status != "busy" ||
 		peers[1].Name != "old-peer" || peers[1].Reachable {
 		t.Fatalf("peers = %+v", peers)
+	}
+
+	// Send target resolution: by name, stable ID, unique alias, and ambiguous alias error.
+	key, disp, online, err := resolveSendTarget("evals-grids", scanned)
+	if err != nil || key != "claude:sess-1" || disp != "evals-grids" || !online {
+		t.Fatalf("resolve by name: %q %q %v %v", key, disp, online, err)
+	}
+	key, disp, online, err = resolveSendTarget("claude-wt", scanned)
+	if err != nil || key != "claude:sess-1" || disp != "evals-grids" || !online {
+		t.Fatalf("resolve by alias: %q %q %v %v", key, disp, online, err)
+	}
+	ambig := append(scanned, LocalAgent{ID: "claude:sess-2", Name: "other-wt", Alias: "claude-wt", Client: "claude", PID: 21})
+	if _, _, _, err := resolveSendTarget("claude-wt", ambig); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous alias error, got %v", err)
 	}
 
 	home := t.TempDir()
