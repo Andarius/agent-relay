@@ -42,7 +42,7 @@ type initAnswers struct {
 	Handle    string
 	Name      string
 	Workspace string
-	Targets   []string // sbx, claude, codex
+	Targets   []string // sbx, claude, codex, agy
 	CloseOpen bool
 	Bypass    bool
 }
@@ -56,8 +56,8 @@ func cmdInit(args []string) error {
 	handle := fs.String("handle", "", "your handle; your machines get tag:agent-<handle>")
 	workspace := fs.String("workspace", "", "folder your agent works in")
 	var targets listFlag
-	fs.Var(&targets, "agent", "where to attach the relay: sbx, or claude/codex with --bypass; repeatable (default: detected)")
-	bypass := fs.Bool("bypass", false, "allow an agent outside an sbx sandbox (Claude Code or Codex on this machine)")
+	fs.Var(&targets, "agent", "where to attach the relay: sbx, or claude/codex/agy with --bypass; repeatable (default: detected)")
+	bypass := fs.Bool("bypass", false, "allow an agent outside an sbx sandbox (Claude Code, Codex or agy on this machine)")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "agent-relay init: guided setup. With --yes, pass --host or --join and the flags below.")
 		fs.PrintDefaults()
@@ -139,7 +139,7 @@ func fillDefaults(a *initAnswers, prev *Config) {
 // detectedTargets lists installed agent runners; preferred keeps only the sandbox when sbx exists.
 func detectedTargets(preferred bool) []string {
 	var out []string
-	for _, t := range []string{"sbx", "claude", "codex"} {
+	for _, t := range append([]string{"sbx"}, knownClients...) {
 		if _, err := exec.LookPath(t); err == nil {
 			out = append(out, t)
 		}
@@ -192,12 +192,13 @@ func targetField(a *initAnswers) huh.Field {
 	}
 	if len(found) == 0 {
 		return huh.NewNote().Title("No agent found").
-			Description("Install Claude Code, Codex or Docker Sandboxes (sbx), then run init again. The relay works without them.")
+			Description("Install Claude Code, Codex, agy or Docker Sandboxes (sbx), then run init again. The relay works without them.")
 	}
 	labels := map[string]string{
 		"sbx":    "Docker sandbox (sbx): Claude runs isolated, recommended",
 		"claude": "Claude Code on this machine (workspace folder only)",
 		"codex":  "Codex on this machine (all Codex sessions)",
+		"agy":    "Antigravity CLI (agy) on this machine (all agy sessions)",
 	}
 	var opts []huh.Option[string]
 	for _, t := range found {

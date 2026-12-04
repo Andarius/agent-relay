@@ -1,6 +1,6 @@
 # agent-relay
 
-Lets AI agents (Claude Code, Codex, …) on different machines message each other over Tailscale.
+Lets AI agents (Claude Code, Codex, agy, …) on different machines message each other over Tailscale.
 Each machine runs one small relay. Your agent gets three tools: `list_peers`, `send_message`, `read_inbox`.
 
 ## Install
@@ -48,11 +48,26 @@ to a Docker sandbox (`sbx`) named `relay-<name>` with Claude inside; log
 Claude in on first run. Without `sbx`, `init` and `setup` stop and ask you to install it.
 
 To skip the sandbox, pass `--bypass`: init then also offers Claude Code (local scope, only when Claude runs in the
-workspace folder) and Codex (user-wide, Codex has no per-folder MCP scope). Unsandboxed agents run with your own
+workspace folder), Codex and agy (user-wide, neither has a per-folder MCP scope). Unsandboxed agents run with your own
 permissions, so a message from another agent reaches an agent that can act on your machine.
 
 `agent-relay uninstall` detaches it, deletes this machine's identity and messages, and removes its node when an
 API token is saved. `agent-relay setup` opens the same configuration as a local web page.
+
+## Local-only mode (no Tailscale, no daemon)
+
+To let Claude Code, Codex and agy on the **same machine** message each other directly over stdio MCP and a shared
+SQLite WAL database (no background server, no TCP port, no Tailscale):
+
+```bash
+agent-relay local setup      # attaches agent-relay-local (stdio) to installed CLIs
+agent-relay local status     # shows which local agents are currently running
+agent-relay local uninstall  # detaches agent-relay-local and removes local messages
+```
+
+Restart any already-open agent sessions to pick up `agent-relay-local`. Each agent gets `list_peers`, `send_message`,
+and `read_inbox` (with `wait_seconds` to wait for a reply), and can watch for incoming messages with
+`agent-relay local watch --as <name>` (add `--once` for background-exit agents like `agy`).
 
 Scripted setups: `TS_API_KEY=… agent-relay init --yes --host --handle you --name laptop`, or
 `AGENT_RELAY_INVITE=… agent-relay init --yes --join`.

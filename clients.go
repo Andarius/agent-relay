@@ -8,7 +8,7 @@ import (
 )
 
 // knownClients are the agent CLIs init can attach the relay to directly, outside a sandbox.
-var knownClients = []string{"claude", "codex"}
+var knownClients = []string{"claude", "codex", "agy"}
 
 // clientRun runs an agent CLI in dir and returns its output with the MCP token masked.
 func clientRun(dir, token string, args ...string) (string, error) {
@@ -16,11 +16,15 @@ func clientRun(dir, token string, args ...string) (string, error) {
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, &out, &out
 	err := cmd.Run()
-	return strings.ReplaceAll(out.String(), token, "<token>"), err
+	s := out.String()
+	if token != "" {
+		s = strings.ReplaceAll(s, token, "<token>")
+	}
+	return s, err
 }
 
 // clientCommands returns the remove and add commands that attach the relay to one client.
-// Claude gets it in local scope for the workspace only; Codex has no per-folder scope, so it is user-wide.
+// Claude gets it in local scope for the workspace only; Codex and agy have no per-folder scope, so they are user-wide.
 func clientCommands(client, url string) (rm, add []string) {
 	switch client {
 	case "claude":
@@ -29,6 +33,9 @@ func clientCommands(client, url string) (rm, add []string) {
 	case "codex":
 		return []string{"codex", "mcp", "remove", "agent-relay"},
 			[]string{"codex", "mcp", "add", "agent-relay", "--url", url}
+	case "agy":
+		return []string{"agy", "mcp", "remove", "agent-relay"},
+			[]string{"agy", "mcp", "add", "-t", "http", "agent-relay", url}
 	}
 	return nil, nil
 }

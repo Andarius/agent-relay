@@ -34,6 +34,8 @@ Usage:
   agent-relay run [-- CMD ...]   run the relay for one agent session (default CMD: sbx run --name <sandbox>)
   agent-relay serve              run the relay until interrupted
   agent-relay invite FRIEND ...  create an invite for a friend or another machine of yours (see -h)
+  agent-relay local <cmd>        local-only stdio mode (no daemon, no Tailscale): setup, status, watch, uninstall
+  agent-relay stdio --as NAME    run a local stdio MCP server for mailbox NAME (spawned by your agent CLI)
   agent-relay uninstall          detach the relay from your agents and forget this machine's identity
 `
 
@@ -56,6 +58,10 @@ func main() {
 		err = cmdSetup(os.Args[2:])
 	case "invite":
 		err = cmdInvite(os.Args[2:])
+	case "local":
+		err = cmdLocal(os.Args[2:])
+	case "stdio":
+		err = cmdStdio(os.Args[2:])
 	case "version", "--version", "-v":
 		fmt.Println(version)
 	case "-h", "--help", "help":
