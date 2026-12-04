@@ -164,7 +164,7 @@ func TestWatchLocalOnce(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.TrimSpace(buf.String()); got != "relay: new message m-42 from claude, call read_inbox" {
+	if got := strings.TrimSpace(buf.String()); got != "relay: new message m-42 from claude, run: agent-relay local inbox" {
 		t.Errorf("watch output = %q", got)
 	}
 	// Watch must leave the message unread for read_inbox.
@@ -198,5 +198,64 @@ func TestWireLocalClients(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(data)); got != strings.Join(want, "\n") {
 		t.Errorf("calls:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
+	}
+}
+
+func TestLocalAgentNameAndDisambiguation(t *testing.T) {
+	if got := localAgentName("", "agy", "/home/julien/Projects/agent-relay"); got != "agy-agent-relay" {
+		t.Fatalf("got %q", got)
+	}
+	if got := localAgentName("My Custom_Box", "claude", "/tmp"); got != "my-custom-box" {
+		t.Fatalf("got %q", got)
+	}
+	agents := disambiguateAgents([]LocalAgent{
+		{Name: "claude-repo", PID: 100},
+		{Name: "claude-repo", PID: 200},
+		{Name: "agy-repo", PID: 300},
+	})
+	if agents[0].Name != "claude-repo-100" || agents[1].Name != "claude-repo-200" || agents[2].Name != "agy-repo" {
+		t.Fatalf("disambiguated = %+v", agents)
+	}
+}
+
+func TestDiscoverLocalPeersAndSkillInstall(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	_, _ = store.Send(ctx, "m1", "agy-relay", "old-peer", "hi")
+	scanned := []LocalAgent{
+		{Name: "agy-relay", Client: "agy", PID: 10, Cwd: "/proj/relay"},
+		{Name: "claude-wt", Client: "claude", PID: 20, Cwd: "/proj/wt"},
+	}
+	peers, err := discoverLocalPeers(ctx, store, scanned, "agy-relay", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 2 || peers[0].Name != "claude-wt" || !peers[0].Reachable || peers[0].Cwd != "/proj/wt" ||
+		peers[1].Name != "old-peer" || peers[1].Reachable {
+		t.Fatalf("peers = %+v", peers)
+	}
+
+	home := t.TempDir()
+	if err := installLocalSkill(home, &Progress{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range skillInstallDirs(home) {
+		b, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+		if err != nil || !strings.Contains(string(b), "agent-relay local peers") {
+			t.Fatalf("skill at %s: err=%v", dir, err)
+		}
+	}
+	if err := uninstallLocalSkill(home, &Progress{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range skillInstallDirs(home) {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("skill dir still exists: %s", dir)
+		}
 	}
 }

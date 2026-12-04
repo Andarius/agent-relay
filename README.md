@@ -56,18 +56,30 @@ API token is saved. `agent-relay setup` opens the same configuration as a local 
 
 ## Local-only mode (no Tailscale, no daemon)
 
-To let Claude Code, Codex and agy on the **same machine** message each other directly over stdio MCP and a shared
-SQLite WAL database (no background server, no TCP port, no Tailscale):
+To let Claude Code, Codex, agy and Vibe sessions on the **same machine** message each other over a shared SQLite WAL
+database (no background server, no TCP port, no Tailscale):
+
+### CLI + skill (recommended, no MCP)
+
+```bash
+agent-relay local skill install   # installs the agent-relay skill for Claude, Codex and agy
+agent-relay local peers           # lists running local agent sessions (<client>-<folder>)
+agent-relay local send <peer> "question"
+agent-relay local inbox --wait 60 # reads inbox or blocks waiting for a reply
+agent-relay local watch --once    # exits on next unread message (omit --once for Claude Monitor)
+```
+
+Identity is auto-detected from the parent agent process and working directory on Linux (`--as <name>` or
+`$AGENT_RELAY_NAME` overrides it).
+
+### Optional stdio MCP
+
+If you prefer MCP tools (`list_peers`, `send_message`, `read_inbox`) over CLI + skill:
 
 ```bash
 agent-relay local setup      # attaches agent-relay-local (stdio) to installed CLIs
-agent-relay local status     # shows which local agents are currently running
 agent-relay local uninstall  # detaches agent-relay-local and removes local messages
 ```
-
-Restart any already-open agent sessions to pick up `agent-relay-local`. Each agent gets `list_peers`, `send_message`,
-and `read_inbox` (with `wait_seconds` to wait for a reply), and can watch for incoming messages with
-`agent-relay local watch --as <name>` (add `--once` for background-exit agents like `agy`).
 
 Scripted setups: `TS_API_KEY=… agent-relay init --yes --host --handle you --name laptop`, or
 `AGENT_RELAY_INVITE=… agent-relay init --yes --join`.

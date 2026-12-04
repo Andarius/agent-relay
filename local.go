@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"database/sql"
+	_ "embed"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +25,9 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+//go:embed assets/skills/agent-relay/SKILL.md
+var localSkillMD []byte
+
 const (
 	localMCPName   = "agent-relay-local"
 	sessionTTL     = 60 * time.Second
@@ -30,7 +36,16 @@ const (
 	maxWaitSeconds = 300
 )
 
-// LocalStore backs same-machine stdio relays with one shared SQLite WAL database.
+// LocalPeer describes one local agent mailbox and whether it is currently running.
+type LocalPeer struct {
+	Name      string `json:"name"`
+	Reachable bool   `json:"reachable"`
+	Client    string `json:"client,omitempty"`
+	PID       int    `json:"pid,omitempty"`
+	Cwd       string `json:"cwd,omitempty"`
+}
+
+// LocalStore backs same-machine relays (CLI or stdio MCP) with one shared SQLite WAL database.
 type LocalStore struct{ db *sql.DB }
 
 func localStateDir(override string) (string, error) {
@@ -131,6 +146,23 @@ func (s *LocalStore) activeSessions(ctx context.Context) (map[string]bool, error
 	return alive, nil
 }
 
+func (s *LocalStore) messagePeers(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT sender FROM local_messages UNION SELECT DISTINCT recipient FROM local_messages`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		names = append(names, n)
+	}
+	return names, rows.Err()
+}
+
 func (s *LocalStore) ListPeers(ctx context.Context, self string) ([]PeerStatus, error) {
 	alive, err := s.activeSessions(ctx)
 	if err != nil {
@@ -140,19 +172,13 @@ func (s *LocalStore) ListPeers(ctx context.Context, self string) ([]PeerStatus, 
 	for n := range alive {
 		names[n] = true
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT sender FROM local_messages UNION SELECT DISTINCT recipient FROM local_messages`)
+	hist, err := s.messagePeers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
-			rows.Close()
-			return nil, err
-		}
+	for _, n := range hist {
 		names[n] = true
 	}
-	rows.Close()
 	delete(names, self)
 
 	out := make([]PeerStatus, 0, len(names))
@@ -170,10 +196,10 @@ func (s *LocalStore) Send(ctx context.Context, id, sender, recipient, body strin
 		return false, err
 	}
 	alive, err := s.activeSessions(ctx)
-	if err != nil {
-		return false, nil
+	if err == nil && alive[recipient] {
+		return true, nil
 	}
-	return alive[recipient], nil
+	return false, nil
 }
 
 func (s *LocalStore) TakeInbox(ctx context.Context, recipient string, includeRead bool, limit int) ([]Message, error) {
@@ -211,6 +237,29 @@ func (s *LocalStore) TakeInbox(ctx context.Context, recipient string, includeRea
 	return msgs, nil
 }
 
+func (s *LocalStore) WaitInbox(ctx context.Context, recipient string, includeRead bool, limit, waitSeconds int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	limit = min(limit, 100)
+	wait := min(max(waitSeconds, 0), maxWaitSeconds)
+	deadline := time.Now().Add(time.Duration(wait) * time.Second)
+	for {
+		msgs, err := s.TakeInbox(ctx, recipient, includeRead, limit)
+		if err != nil {
+			return nil, err
+		}
+		if len(msgs) > 0 || wait == 0 || includeRead || !time.Now().Before(deadline) {
+			return msgs, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(localPollEvery):
+		}
+	}
+}
+
 func (s *LocalStore) PeekUnread(ctx context.Context, recipient string) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, sender, body, created_at FROM local_messages WHERE recipient = ? AND read_at IS NULL ORDER BY created_at`,
@@ -228,6 +277,104 @@ func (s *LocalStore) PeekUnread(ctx context.Context, recipient string) ([]Messag
 		msgs = append(msgs, m)
 	}
 	return msgs, rows.Err()
+}
+
+// Identity and peer discovery
+
+func localAgentName(explicit, client, cwd string) string {
+	raw := explicit
+	if raw == "" {
+		base := filepath.Base(cwd)
+		if cwd != "" && base != "" && base != "/" && base != "." {
+			raw = client + "-" + base
+		} else {
+			raw = client
+		}
+	}
+	n := slug(raw)
+	if n == "" {
+		return client
+	}
+	return n
+}
+
+func disambiguateAgents(agents []LocalAgent) []LocalAgent {
+	counts := map[string]int{}
+	for _, a := range agents {
+		counts[a.Name]++
+	}
+	out := make([]LocalAgent, len(agents))
+	for i, a := range agents {
+		if counts[a.Name] > 1 && a.PID > 0 {
+			suffix := "-" + strconv.Itoa(a.PID)
+			prefix := a.Name
+			if maxPrefix := 41 - len(suffix); len(prefix) > maxPrefix {
+				prefix = strings.TrimRight(prefix[:maxPrefix], "-")
+			}
+			a.Name = prefix + suffix
+		}
+		out[i] = a
+	}
+	return out
+}
+
+func resolveLocalIdentity(explicitAs string) (LocalAgent, error) {
+	if explicitAs != "" {
+		if !nameRe.MatchString(explicitAs) {
+			return LocalAgent{}, fmt.Errorf("--as %q: use lowercase letters, digits and dashes", explicitAs)
+		}
+		return LocalAgent{Name: explicitAs}, nil
+	}
+	if envName := strings.TrimSpace(os.Getenv("AGENT_RELAY_NAME")); envName != "" {
+		if !nameRe.MatchString(envName) {
+			return LocalAgent{}, fmt.Errorf("AGENT_RELAY_NAME %q: use lowercase letters, digits and dashes", envName)
+		}
+		return LocalAgent{Name: envName}, nil
+	}
+	if a, ok := detectSelfAgent(); ok {
+		return a, nil
+	}
+	return LocalAgent{}, errors.New("could not detect agent identity: pass --as NAME or set $AGENT_RELAY_NAME")
+}
+
+func discoverLocalPeers(ctx context.Context, store *LocalStore, scanned []LocalAgent, excludeName string, excludePID int) ([]LocalPeer, error) {
+	byName := map[string]LocalPeer{}
+	for _, a := range scanned {
+		if (excludePID > 0 && a.PID == excludePID) || (excludeName != "" && a.Name == excludeName) {
+			continue
+		}
+		byName[a.Name] = LocalPeer{Name: a.Name, Reachable: true, Client: a.Client, PID: a.PID, Cwd: a.Cwd}
+	}
+	alive, err := store.activeSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for name := range alive {
+		if excludeName != "" && name == excludeName {
+			continue
+		}
+		p := byName[name]
+		p.Name, p.Reachable = name, true
+		byName[name] = p
+	}
+	hist, err := store.messagePeers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range hist {
+		if excludeName != "" && name == excludeName {
+			continue
+		}
+		if _, ok := byName[name]; !ok {
+			byName[name] = LocalPeer{Name: name, Reachable: false}
+		}
+	}
+	out := make([]LocalPeer, 0, len(byName))
+	for _, p := range byName {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
 }
 
 // LocalMCPServer builds the stdio MCP server for one local mailbox.
@@ -271,27 +418,11 @@ func newLocalMCPServer(store *LocalStore, self string) *mcp.Server {
 		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "read_inbox", Description: "Return received messages oldest first and mark them read; set wait_seconds to wait for a reply."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in LocalInboxIn) (*mcp.CallToolResult, InboxOut, error) {
-			limit := in.Limit
-			if limit <= 0 {
-				limit = 20
+			msgs, err := store.WaitInbox(ctx, self, in.IncludeRead, in.Limit, in.WaitSeconds)
+			if err != nil {
+				return nil, InboxOut{}, err
 			}
-			limit = min(limit, 100)
-			wait := min(max(in.WaitSeconds, 0), maxWaitSeconds)
-			deadline := time.Now().Add(time.Duration(wait) * time.Second)
-			for {
-				msgs, err := store.TakeInbox(ctx, self, in.IncludeRead, limit)
-				if err != nil {
-					return nil, InboxOut{}, err
-				}
-				if len(msgs) > 0 || wait == 0 || in.IncludeRead || !time.Now().Before(deadline) {
-					return nil, InboxOut{Note: untrustedMsg, Messages: msgs}, nil
-				}
-				select {
-				case <-ctx.Done():
-					return nil, InboxOut{}, ctx.Err()
-				case <-time.After(localPollEvery):
-				}
-			}
+			return nil, InboxOut{Note: untrustedMsg, Messages: msgs}, nil
 		})
 	return srv
 }
@@ -343,24 +474,39 @@ func cmdStdio(args []string) error {
 
 func cmdLocal(args []string) error {
 	const localUsage = `Usage:
+  agent-relay local peers [--as NAME] [--json]             list other local agents and their folders
+  agent-relay local send [--as NAME] <to> [msg...]         send a message (or read message from stdin)
+  agent-relay local inbox [--as NAME] [--wait N] [--all]   read received messages (optionally wait up to N seconds)
+  agent-relay local watch [--as NAME] [--once]             wait for incoming messages and print a line
+  agent-relay local whoami [--as NAME] [--json]            print this agent's detected mailbox name
+  agent-relay local status [--json]                        list all local agents including self
+  agent-relay local skill <install|uninstall|print>        install or remove the local agent-relay skill (no MCP)
   agent-relay local setup [--agent claude|codex|agy ...]   attach local stdio MCP to installed CLIs
-  agent-relay local status [--dir DIR]                     list currently running local agents
-  agent-relay local watch --as NAME [--once] [--dir DIR]   wait for incoming messages and print a line
-  agent-relay local uninstall [--agent ...] [--dir DIR]    detach local stdio MCP and delete local messages
+  agent-relay local uninstall [--agent ...]                detach local stdio MCP and delete local messages
 `
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, localUsage)
 		os.Exit(2)
 	}
 	switch args[0] {
+	case "peers", "ls":
+		return cmdLocalPeers(args[1:], false)
+	case "status":
+		return cmdLocalPeers(args[1:], true)
+	case "whoami":
+		return cmdLocalWhoami(args[1:])
+	case "send":
+		return cmdLocalSend(args[1:])
+	case "inbox":
+		return cmdLocalInbox(args[1:])
+	case "watch":
+		return cmdLocalWatch(args[1:])
+	case "skill":
+		return cmdLocalSkill(args[1:])
 	case "setup", "init":
 		return cmdLocalSetup(args[1:])
 	case "uninstall", "remove":
 		return cmdLocalUninstall(args[1:])
-	case "watch":
-		return cmdLocalWatch(args[1:])
-	case "status":
-		return cmdLocalStatus(args[1:])
 	case "-h", "--help", "help":
 		fmt.Print(localUsage)
 		return nil
@@ -370,6 +516,302 @@ func cmdLocal(args []string) error {
 		return nil
 	}
 }
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func cmdLocalWhoami(args []string) error {
+	fs := flag.NewFlagSet("local whoami", flag.ExitOnError)
+	as := fs.String("as", "", "override mailbox name")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+	id, err := resolveLocalIdentity(*as)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(id)
+	}
+	if id.Cwd != "" {
+		fmt.Printf("%s (%s pid=%d cwd=%s)\n", id.Name, id.Client, id.PID, id.Cwd)
+	} else {
+		fmt.Println(id.Name)
+	}
+	return nil
+}
+
+func cmdLocalPeers(args []string, includeSelf bool) error {
+	fs := flag.NewFlagSet("local peers", flag.ExitOnError)
+	as := fs.String("as", "", "override own mailbox name")
+	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+
+	stateDir, err := localStateDir(*dir)
+	if err != nil {
+		return err
+	}
+	store, err := OpenLocalStore(stateDir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	var selfName string
+	var selfPID int
+	if !includeSelf {
+		if id, err := resolveLocalIdentity(*as); err == nil {
+			selfName, selfPID = id.Name, id.PID
+		}
+	}
+	peers, err := discoverLocalPeers(context.Background(), store, scanRunningAgents(), selfName, selfPID)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(map[string]any{"peers": peers})
+	}
+	if len(peers) == 0 {
+		fmt.Println("no local agents found")
+		return nil
+	}
+	for _, p := range peers {
+		st := "offline"
+		if p.Reachable {
+			st = "online"
+		}
+		if p.Cwd != "" {
+			fmt.Printf("%-28s %-8s %s\n", p.Name, st, p.Cwd)
+		} else {
+			fmt.Printf("%-28s %s\n", p.Name, st)
+		}
+	}
+	return nil
+}
+
+func cmdLocalSend(args []string) error {
+	fs := flag.NewFlagSet("local send", flag.ExitOnError)
+	as := fs.String("as", "", "override sender mailbox name")
+	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+	rest := fs.Args()
+	if len(rest) == 0 {
+		return errors.New("usage: agent-relay local send [--as NAME] <to> [message...]")
+	}
+	to := rest[0]
+	var body string
+	if len(rest) > 1 {
+		body = strings.Join(rest[1:], " ")
+	} else {
+		b, err := io.ReadAll(io.LimitReader(os.Stdin, maxBody+1))
+		if err != nil {
+			return err
+		}
+		body = strings.TrimRight(string(b), "\r\n")
+	}
+	self, err := resolveLocalIdentity(*as)
+	if err != nil {
+		return err
+	}
+	if !nameRe.MatchString(to) || to == self.Name {
+		return fmt.Errorf("invalid target %q: use lowercase letters, digits and dashes, and not self (%s)", to, self.Name)
+	}
+	if strings.TrimSpace(body) == "" || len(body) > maxBody {
+		return fmt.Errorf("body must be 1..%d chars", maxBody)
+	}
+	stateDir, err := localStateDir(*dir)
+	if err != nil {
+		return err
+	}
+	store, err := OpenLocalStore(stateDir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	id := uuid.NewString()
+	online, err := store.Send(ctx, id, self.Name, to, body)
+	if err != nil {
+		return err
+	}
+	if !online {
+		for _, a := range scanRunningAgents() {
+			if a.Name == to {
+				online = true
+				break
+			}
+		}
+	}
+	status := "queued"
+	if online {
+		status = "delivered"
+	}
+	if *asJSON {
+		return printJSON(SendOut{ID: id, Status: status})
+	}
+	fmt.Printf("%s %s (from %s to %s)\n", status, id, self.Name, to)
+	return nil
+}
+
+func cmdLocalInbox(args []string) error {
+	fs := flag.NewFlagSet("local inbox", flag.ExitOnError)
+	as := fs.String("as", "", "override recipient mailbox name")
+	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
+	wait := fs.Int("wait", 0, "wait up to N seconds (max 300) for an unread message")
+	all := fs.Bool("all", false, "include messages already read")
+	limit := fs.Int("limit", 20, "max messages, 1-100")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+
+	self, err := resolveLocalIdentity(*as)
+	if err != nil {
+		return err
+	}
+	stateDir, err := localStateDir(*dir)
+	if err != nil {
+		return err
+	}
+	store, err := OpenLocalStore(stateDir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	msgs, err := store.WaitInbox(ctx, self.Name, *all, *limit, *wait)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
+	}
+	if *asJSON {
+		return printJSON(InboxOut{Note: untrustedMsg, Messages: msgs})
+	}
+	if len(msgs) == 0 {
+		fmt.Printf("inbox empty (%s)\n", self.Name)
+		return nil
+	}
+	fmt.Println("Note:", untrustedMsg)
+	for _, m := range msgs {
+		fmt.Printf("\n[%s] from %s (id=%s)\n%s\n", m.ReceivedAt, m.From, m.ID, m.Body)
+	}
+	return nil
+}
+
+func watchLocal(ctx context.Context, store *LocalStore, recipient string, once bool, out io.Writer) error {
+	seen := map[string]bool{}
+	for {
+		msgs, err := store.PeekUnread(ctx, recipient)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, m := range msgs {
+			if seen[m.ID] {
+				continue
+			}
+			seen[m.ID] = true
+			found = true
+			fmt.Fprintf(out, "relay: new message %s from %s, run: agent-relay local inbox\n", m.ID, m.From)
+		}
+		if once && found {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(localPollEvery):
+		}
+	}
+}
+
+func cmdLocalWatch(args []string) error {
+	fs := flag.NewFlagSet("local watch", flag.ExitOnError)
+	as := fs.String("as", "", "local mailbox to watch (default: auto-detected)")
+	once := fs.Bool("once", false, "exit after printing the first batch of unread messages")
+	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
+	_ = fs.Parse(args)
+	self, err := resolveLocalIdentity(*as)
+	if err != nil {
+		return err
+	}
+	stateDir, err := localStateDir(*dir)
+	if err != nil {
+		return err
+	}
+	store, err := OpenLocalStore(stateDir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return watchLocal(ctx, store, self.Name, *once, os.Stdout)
+}
+
+// Skill install/uninstall
+
+func skillInstallDirs(home string) []string {
+	return []string{
+		filepath.Join(home, ".agents", "skills", "agent-relay"),
+		filepath.Join(home, ".claude", "skills", "agent-relay"),
+	}
+}
+
+func installLocalSkill(home string, prog *Progress) error {
+	for _, dir := range skillInstallDirs(home) {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		dst := filepath.Join(dir, "SKILL.md")
+		if err := os.WriteFile(dst, localSkillMD, 0o644); err != nil {
+			return err
+		}
+		prog.Add("installed skill at %s", dst)
+	}
+	return nil
+}
+
+func uninstallLocalSkill(home string, prog *Progress) error {
+	for _, dir := range skillInstallDirs(home) {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+		prog.Add("removed skill %s", dir)
+	}
+	return nil
+}
+
+func cmdLocalSkill(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: agent-relay local skill <install|uninstall|print>")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	prog := &Progress{echo: true}
+	switch args[0] {
+	case "install":
+		return installLocalSkill(home, prog)
+	case "uninstall", "remove":
+		return uninstallLocalSkill(home, prog)
+	case "print":
+		_, err := os.Stdout.Write(localSkillMD)
+		return err
+	default:
+		return errors.New("usage: agent-relay local skill <install|uninstall|print>")
+	}
+}
+
+// Local stdio MCP setup/uninstall
 
 func localClientCommands(client, bin string) (rm, add []string) {
 	switch client {
@@ -471,85 +913,4 @@ func cmdLocalUninstall(args []string) error {
 	}
 	prog.Add("deleted local relay state at %s", stateDir)
 	return nil
-}
-
-func cmdLocalStatus(args []string) error {
-	fs := flag.NewFlagSet("local status", flag.ExitOnError)
-	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
-	_ = fs.Parse(args)
-	stateDir, err := localStateDir(*dir)
-	if err != nil {
-		return err
-	}
-	store, err := OpenLocalStore(stateDir)
-	if err != nil {
-		return err
-	}
-	defer store.Close()
-	peers, err := store.ListPeers(context.Background(), "")
-	if err != nil {
-		return err
-	}
-	if len(peers) == 0 {
-		fmt.Println("no local agents active")
-		return nil
-	}
-	for _, p := range peers {
-		st := "offline"
-		if p.Reachable {
-			st = "online"
-		}
-		fmt.Printf("%-16s %s\n", p.Name, st)
-	}
-	return nil
-}
-
-func watchLocal(ctx context.Context, store *LocalStore, recipient string, once bool, out io.Writer) error {
-	seen := map[string]bool{}
-	for {
-		msgs, err := store.PeekUnread(ctx, recipient)
-		if err != nil {
-			return err
-		}
-		found := false
-		for _, m := range msgs {
-			if seen[m.ID] {
-				continue
-			}
-			seen[m.ID] = true
-			found = true
-			fmt.Fprintf(out, "relay: new message %s from %s, call read_inbox\n", m.ID, m.From)
-		}
-		if once && found {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(localPollEvery):
-		}
-	}
-}
-
-func cmdLocalWatch(args []string) error {
-	fs := flag.NewFlagSet("local watch", flag.ExitOnError)
-	as := fs.String("as", "", "local mailbox to watch (e.g. claude, codex, agy)")
-	once := fs.Bool("once", false, "exit after printing the first batch of unread messages")
-	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
-	_ = fs.Parse(args)
-	if !nameRe.MatchString(*as) {
-		return fmt.Errorf("--as %q: use lowercase letters, digits and dashes", *as)
-	}
-	stateDir, err := localStateDir(*dir)
-	if err != nil {
-		return err
-	}
-	store, err := OpenLocalStore(stateDir)
-	if err != nil {
-		return err
-	}
-	defer store.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return watchLocal(ctx, store, *as, *once, os.Stdout)
 }
