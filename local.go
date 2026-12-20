@@ -617,6 +617,7 @@ func cmdLocal(args []string) error {
   agent-relay local watch [--as NAME] [--once]               wait for incoming messages and print a line
   agent-relay local whoami [--as NAME] [--json]              print this agent's detected name and stable ID
   agent-relay local status [--json]                          list all local agents including self
+  agent-relay local log [--since 24h] [--limit N] [--json]   list recent messages between local agents
   agent-relay local skill <install|uninstall|print>          install or remove the local agent-relay skill (no MCP)
   agent-relay local hooks <install|uninstall> [CLI ...]      install or remove automatic inbox hooks (claude, codex, agy, vibe)
   agent-relay local hook                                     hook handler invoked by agent CLIs on stdin
@@ -634,6 +635,8 @@ func cmdLocal(args []string) error {
 		return cmdLocalPeers(args[1:], true)
 	case "whoami":
 		return cmdLocalWhoami(args[1:])
+	case "log":
+		return cmdLocalLog(args[1:])
 	case "send":
 		return cmdLocalSend(args[1:])
 	case "inbox":
