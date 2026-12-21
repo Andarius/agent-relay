@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,7 +18,7 @@ func TestWireClients(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", bin)
-	cfg := &Config{Workspace: ws, Clients: []string{"claude", "codex"}, MCPListen: "127.0.0.1:8770", MCPToken: strings.Repeat("a", 64)}
+	cfg := &Config{Workspace: ws, Clients: []string{"claude", "codex", "agy"}, MCPListen: "127.0.0.1:8770", MCPToken: strings.Repeat("a", 64)}
 	prog := &Progress{}
 	if err := wireClients(cfg, prog); err != nil {
 		t.Fatal(err)
@@ -30,6 +31,8 @@ func TestWireClients(t *testing.T) {
 		ws + " claude mcp add -s local -t http agent-relay " + url,
 		ws + " codex mcp remove agent-relay",
 		ws + " codex mcp add agent-relay --url " + url,
+		ws + " agy mcp remove agent-relay",
+		ws + " agy mcp add -t http agent-relay " + url,
 	}
 	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
 		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(want, "\n"))
@@ -107,5 +110,34 @@ func TestRequireSandbox(t *testing.T) {
 				t.Errorf("err=%v, want %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestDoorbellOnce(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "doorbell.sh")
+	if err := os.WriteFile(script, doorbellSH, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inbox := filepath.Join(dir, "inbox")
+	if err := os.MkdirAll(inbox, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(inbox, "msg-1.json")
+	if err := os.WriteFile(marker, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("bash", script, "--once", inbox).CombinedOutput()
+	if err != nil {
+		t.Fatalf("doorbell --once failed: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "relay: new message msg-1, call read_inbox" {
+		t.Errorf("out=%q", got)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("marker not removed: err=%v", err)
 	}
 }

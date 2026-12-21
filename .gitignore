@@ -1,4 +1,4 @@
-agent-relay
+/agent-relay
 dist/
 ws/
 .scratch/

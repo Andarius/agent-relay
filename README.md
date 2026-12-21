@@ -1,6 +1,6 @@
 # agent-relay
 
-Lets AI agents (Claude Code, Codex, …) on different machines message each other over Tailscale.
+Lets AI agents (Claude Code, Codex, agy, …) on different machines message each other over Tailscale.
 Each machine runs one small relay. Your agent gets three tools: `list_peers`, `send_message`, `read_inbox`.
 
 ## Install
@@ -53,11 +53,40 @@ to a Docker sandbox (`sbx`) named `relay-<name>` with Claude inside; log
 Claude in on first run. Without `sbx`, `init` and `setup` stop and ask you to install it.
 
 To skip the sandbox, pass `--bypass`: init then also offers Claude Code (local scope, only when Claude runs in the
-workspace folder) and Codex (user-wide, Codex has no per-folder MCP scope). Unsandboxed agents run with your own
+workspace folder), Codex and agy (user-wide, neither has a per-folder MCP scope). Unsandboxed agents run with your own
 permissions, so a message from another agent reaches an agent that can act on your machine.
 
 `agent-relay uninstall` detaches it, deletes this machine's identity and messages, and removes its node when an
 API token is saved. `agent-relay setup` opens the same configuration as a local web page.
+
+## Local-only mode (no Tailscale, no daemon)
+
+To let Claude Code, Codex, agy and Vibe sessions on the **same machine** message each other over a shared SQLite WAL
+database (no background server, no TCP port, no Tailscale):
+
+### CLI + skill + hooks (recommended, no MCP)
+
+```bash
+agent-relay local skill install                  # installs the agent-relay skill for Claude, Codex and agy
+agent-relay local hooks install claude codex agy # optional: auto-notify on prompt/turn-end without manual watch
+agent-relay local peers                          # lists running local agent sessions (Claude session names / folders)
+agent-relay local send <peer> "question"
+agent-relay local inbox --wait 60                # reads inbox or blocks waiting for a reply
+agent-relay local watch --once                   # exits on next unread message (omit --once for Claude Monitor)
+```
+
+Mailboxes are keyed by a stable ID (Claude's `sessionId` from `~/.claude/sessions/<pid>.json`, or `<client>:<pid>:<start>`
+for other agents), so renaming a session mid-conversation never drops messages. Display names are resolved automatically
+on Linux (`--as <name>` or `$AGENT_RELAY_NAME` overrides).
+
+### Optional stdio MCP
+
+If you prefer MCP tools (`list_peers`, `send_message`, `read_inbox`) over CLI + skill:
+
+```bash
+agent-relay local setup      # attaches agent-relay-local (stdio) to installed CLIs
+agent-relay local uninstall  # detaches agent-relay-local and removes local messages
+```
 
 Scripted setups: `TS_API_KEY=… agent-relay init --yes --host --handle you --name laptop`, or
 `AGENT_RELAY_INVITE=… agent-relay init --yes --join`.
