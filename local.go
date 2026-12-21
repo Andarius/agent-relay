@@ -329,38 +329,28 @@ func (s *LocalStore) PeekUnreadMulti(ctx context.Context, recipients []string) (
 }
 
 // ClaimUnnotified returns senders of unread, unnotified messages and marks them notified so hooks don't repeat.
+// One UPDATE ... RETURNING, so two concurrent hooks never both claim the same message.
 func (s *LocalStore) ClaimUnnotified(ctx context.Context, recipients []string) ([]string, error) {
 	if len(recipients) == 0 {
 		return nil, nil
 	}
 	where, args := recipientClause(recipients)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, sender FROM local_messages WHERE `+where+` AND read_at IS NULL AND notified_at IS NULL ORDER BY created_at`,
-		args...)
+		`UPDATE local_messages SET notified_at = ? WHERE `+where+` AND read_at IS NULL AND notified_at IS NULL RETURNING sender`,
+		append([]any{now()}, args...)...)
 	if err != nil {
 		return nil, err
 	}
-	var ids []any
+	defer rows.Close()
 	var senders []string
 	for rows.Next() {
-		var id, sender string
-		if err := rows.Scan(&id, &sender); err != nil {
-			rows.Close()
+		var sender string
+		if err := rows.Scan(&sender); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
 		senders = append(senders, sender)
 	}
-	rows.Close()
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	q := `UPDATE local_messages SET notified_at = ? WHERE id IN (` +
-		strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + `)`
-	if _, err := s.db.ExecContext(ctx, q, append([]any{now()}, ids...)...); err != nil {
-		return nil, err
-	}
-	return senders, nil
+	return senders, rows.Err()
 }
 
 // Identity and peer discovery
@@ -617,7 +607,8 @@ func cmdLocal(args []string) error {
   agent-relay local watch [--as NAME] [--once]               wait for incoming messages and print a line
   agent-relay local whoami [--as NAME] [--json]              print this agent's detected name and stable ID
   agent-relay local status [--json]                          list all local agents including self
-  agent-relay local log [--since 24h] [--limit N] [--json]   list recent messages between local agents
+  agent-relay local log [--since 24h] [--limit N] [--unread] [--json]  list recent messages between local agents
+  agent-relay local channel [--as NAME]                      Claude Code channel: wakes an idle session on new messages
   agent-relay local skill <install|uninstall|print>          install or remove the local agent-relay skill (no MCP)
   agent-relay local hooks <install|uninstall> [CLI ...]      install or remove automatic inbox hooks (claude, codex, agy, vibe)
   agent-relay local hook                                     hook handler invoked by agent CLIs on stdin
@@ -637,6 +628,8 @@ func cmdLocal(args []string) error {
 		return cmdLocalWhoami(args[1:])
 	case "log":
 		return cmdLocalLog(args[1:])
+	case "channel":
+		return cmdLocalChannel(args[1:])
 	case "send":
 		return cmdLocalSend(args[1:])
 	case "inbox":

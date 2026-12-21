@@ -292,22 +292,32 @@ func TestLocalLogNamesMailboxesAndKeepsNewest(t *testing.T) {
 		}
 	}
 	insert("old", "trame-hub", "claude:abc", "2026-01-01T00:00:00Z", true)
+	insert("stale", "trame-hub", "claude:abc", "2026-01-02T00:00:00Z", false)
 	insert("a", "trame-hub", "claude:abc", "2026-03-01T10:00:00Z", true)
 	insert("b", "trame-renderer", "trame-hub", "2026-03-01T10:01:00Z", false)
 	insert("c", "trame-renderer", "codex:9:9", "2026-03-01T10:02:00Z", false)
 
 	since, _ := time.Parse(time.RFC3339, "2026-02-01T00:00:00Z")
-	msgs, err := store.Log(ctx, since, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nameMessages(msgs, []LocalPeer{{ID: "claude:abc", Name: "trame-renderer"}, {Name: "trame-hub"}})
-	got := []string{}
-	for _, m := range msgs {
-		got = append(got, m.ID+":"+m.From+">"+m.To+":"+m.ToKey+":"+map[bool]string{true: "read", false: "unread"}[m.ReadAt != nil])
-	}
-	want := "b:trame-renderer>trame-hub:trame-hub:unread c:trame-renderer>codex:9:9:codex:9:9:unread"
-	if strings.Join(got, " ") != want {
-		t.Fatalf("log = %v, want %v", got, want)
+	for _, tc := range []struct {
+		limit  int
+		unread bool
+		want   string
+	}{
+		{2, false, "b:trame-renderer>trame-hub:trame-hub:unread c:trame-renderer>codex:9:9:codex:9:9:unread"},
+		// --unread keeps the old unread message, not the old read one
+		{10, true, "stale:trame-hub>trame-renderer:claude:abc:unread a:trame-hub>trame-renderer:claude:abc:read b:trame-renderer>trame-hub:trame-hub:unread c:trame-renderer>codex:9:9:codex:9:9:unread"},
+	} {
+		msgs, err := store.Log(ctx, since, tc.limit, tc.unread)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nameMessages(msgs, []LocalPeer{{ID: "claude:abc", Name: "trame-renderer"}, {Name: "trame-hub"}})
+		got := []string{}
+		for _, m := range msgs {
+			got = append(got, m.ID+":"+m.From+">"+m.To+":"+m.ToKey+":"+map[bool]string{true: "read", false: "unread"}[m.ReadAt != nil])
+		}
+		if strings.Join(got, " ") != tc.want {
+			t.Fatalf("log(unread=%v) = %v, want %v", tc.unread, got, tc.want)
+		}
 	}
 }

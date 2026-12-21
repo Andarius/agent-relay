@@ -10,22 +10,23 @@ import (
 
 // LogMessage is one local message as `local log` reports it: From/To are peer names when known.
 type LogMessage struct {
-	ID        string  `json:"id"`
-	From      string  `json:"from"`
-	To        string  `json:"to"`
-	FromKey   string  `json:"from_key"`
-	ToKey     string  `json:"to_key"`
-	Body      string  `json:"body"`
-	CreatedAt string  `json:"created_at"`
-	ReadAt    *string `json:"read_at"`
+	ID         string  `json:"id"`
+	From       string  `json:"from"`
+	To         string  `json:"to"`
+	FromKey    string  `json:"from_key"`
+	ToKey      string  `json:"to_key"`
+	Body       string  `json:"body"`
+	CreatedAt  string  `json:"created_at"`
+	ReadAt     *string `json:"read_at"`
+	NotifiedAt *string `json:"notified_at"`
 }
 
-// Log returns the messages sent since `since`, oldest first, at most `limit` (the newest kept).
-func (s *LocalStore) Log(ctx context.Context, since time.Time, limit int) ([]LogMessage, error) {
+// Log returns the messages sent since `since` (plus every unread one when `unread`), oldest first, at most `limit` (the newest kept).
+func (s *LocalStore) Log(ctx context.Context, since time.Time, limit int, unread bool) ([]LogMessage, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, sender, recipient, body, created_at, read_at FROM (
-			SELECT * FROM local_messages WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?
-		) ORDER BY created_at, id`, since.UTC().Format(time.RFC3339), limit)
+		SELECT id, sender, recipient, body, created_at, read_at, notified_at FROM (
+			SELECT * FROM local_messages WHERE created_at >= ? OR (? AND read_at IS NULL) ORDER BY created_at DESC, id DESC LIMIT ?
+		) ORDER BY created_at, id`, since.UTC().Format(time.RFC3339), unread, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +34,7 @@ func (s *LocalStore) Log(ctx context.Context, since time.Time, limit int) ([]Log
 	var out []LogMessage
 	for rows.Next() {
 		var m LogMessage
-		if err := rows.Scan(&m.ID, &m.FromKey, &m.ToKey, &m.Body, &m.CreatedAt, &m.ReadAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.FromKey, &m.ToKey, &m.Body, &m.CreatedAt, &m.ReadAt, &m.NotifiedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -67,6 +68,7 @@ func cmdLocalLog(args []string) error {
 	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
 	since := fs.Duration("since", 24*time.Hour, "only messages sent within this duration")
 	limit := fs.Int("limit", 500, "max messages, the newest kept")
+	unread := fs.Bool("unread", false, "also list unread messages older than --since")
 	asJSON := fs.Bool("json", false, "output JSON: {peers, messages}")
 	_ = fs.Parse(args)
 	if *limit < 1 {
@@ -88,7 +90,7 @@ func cmdLocalLog(args []string) error {
 	if err != nil {
 		return err
 	}
-	msgs, err := store.Log(ctx, time.Now().Add(-*since), *limit)
+	msgs, err := store.Log(ctx, time.Now().Add(-*since), *limit, *unread)
 	if err != nil {
 		return err
 	}
