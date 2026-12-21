@@ -273,3 +273,41 @@ func TestDiscoverLocalPeersAndSkillInstall(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalLogNamesMailboxesAndKeepsNewest(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	insert := func(id, from, to, at string, read bool) {
+		var readAt any
+		if read {
+			readAt = at
+		}
+		if _, err := store.db.Exec(`INSERT INTO local_messages (id, sender, recipient, body, created_at, read_at) VALUES (?, ?, ?, ?, ?, ?)`,
+			id, from, to, "body "+id, at, readAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("old", "trame-hub", "claude:abc", "2026-01-01T00:00:00Z", true)
+	insert("a", "trame-hub", "claude:abc", "2026-03-01T10:00:00Z", true)
+	insert("b", "trame-renderer", "trame-hub", "2026-03-01T10:01:00Z", false)
+	insert("c", "trame-renderer", "codex:9:9", "2026-03-01T10:02:00Z", false)
+
+	since, _ := time.Parse(time.RFC3339, "2026-02-01T00:00:00Z")
+	msgs, err := store.Log(ctx, since, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nameMessages(msgs, []LocalPeer{{ID: "claude:abc", Name: "trame-renderer"}, {Name: "trame-hub"}})
+	got := []string{}
+	for _, m := range msgs {
+		got = append(got, m.ID+":"+m.From+">"+m.To+":"+m.ToKey+":"+map[bool]string{true: "read", false: "unread"}[m.ReadAt != nil])
+	}
+	want := "b:trame-renderer>trame-hub:trame-hub:unread c:trame-renderer>codex:9:9:codex:9:9:unread"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("log = %v, want %v", got, want)
+	}
+}
