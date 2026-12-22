@@ -86,7 +86,11 @@ func cmdLocalLog(args []string) error {
 	defer store.Close()
 
 	ctx := context.Background()
-	peers, err := discoverLocalPeers(ctx, store, scanRunningAgents(), LocalAgent{})
+	live, err := store.scanLive(ctx)
+	if err != nil {
+		return err
+	}
+	peers, err := discoverLocalPeers(ctx, store, live, LocalAgent{})
 	if err != nil {
 		return err
 	}

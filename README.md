@@ -75,9 +75,17 @@ agent-relay local inbox --wait 60                # reads inbox or blocks waiting
 agent-relay local watch --once                   # exits on next unread message (omit --once for Claude Monitor)
 ```
 
-Mailboxes are keyed by a stable ID (Claude's `sessionId` from `~/.claude/sessions/<pid>.json`, or `<client>:<pid>:<start>`
-for other agents), so renaming a session mid-conversation never drops messages. Display names are resolved automatically
-on Linux (`--as <name>` or `$AGENT_RELAY_NAME` overrides).
+Claude, Codex and agy mailboxes belong to the conversation (`claude:<session>`, `codex:<thread>`, `agy:<conversation>`):
+unread mail survives a restart, a reboot and a rename, and `/resume` brings back the mail of the conversation it opens.
+A Vibe mailbox belongs to its process and ends with it.
+
+Display names are resolved automatically on Linux (`--as <name>` or `$AGENT_RELAY_NAME` overrides). Agents in the same
+folder get a suffix from their conversation, so a name like `codex-api-402e43` stays valid after a restart, and mail sent
+to it while the conversation is closed waits there.
+
+A Codex or agy conversation is known from its first hook or relay command. When Codex runs its shared background server,
+a terminal is listed from that moment, and `peers` shows as many conversations as there are open Codex terminals, the
+last active first.
 
 ### Optional stdio MCP
 

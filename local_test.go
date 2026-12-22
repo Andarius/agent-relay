@@ -241,16 +241,16 @@ func TestDiscoverLocalPeersAndSkillInstall(t *testing.T) {
 	}
 
 	// Send target resolution: by name, stable ID, unique alias, and ambiguous alias error.
-	key, disp, online, err := resolveSendTarget("evals-grids", scanned)
+	key, disp, online, err := resolveSendTarget("evals-grids", scanned, nil)
 	if err != nil || key != "claude:sess-1" || disp != "evals-grids" || !online {
 		t.Fatalf("resolve by name: %q %q %v %v", key, disp, online, err)
 	}
-	key, disp, online, err = resolveSendTarget("claude-wt", scanned)
+	key, disp, online, err = resolveSendTarget("claude-wt", scanned, nil)
 	if err != nil || key != "claude:sess-1" || disp != "evals-grids" || !online {
 		t.Fatalf("resolve by alias: %q %q %v %v", key, disp, online, err)
 	}
 	ambig := append(scanned, LocalAgent{ID: "claude:sess-2", Name: "other-wt", Alias: "claude-wt", Client: "claude", PID: 21})
-	if _, _, _, err := resolveSendTarget("claude-wt", ambig); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+	if _, _, _, err := resolveSendTarget("claude-wt", ambig, nil); err == nil || !strings.Contains(err.Error(), "ambiguous") {
 		t.Fatalf("expected ambiguous alias error, got %v", err)
 	}
 

@@ -30,6 +30,8 @@ var (
 type localHookInput struct {
 	Event              string `json:"hook_event_name"`
 	AgyEvent           string `json:"hookEventName"`
+	SessionID          string `json:"session_id"`
+	Cwd                string `json:"cwd"`
 	ConversationID     string `json:"conversationId"`
 	RootConversationID string `json:"rootConversationId"`
 	TerminationReason  string `json:"terminationReason"`
@@ -59,18 +61,19 @@ func hookNotice(senders []string) string {
 		len(senders), strings.Join(slices.Compact(s), ", "), untrustedMsg)
 }
 
-// runLocalHook processes one hook invocation on stdin and returns the JSON object to write on stdout (or nil).
-func runLocalHook(ctx context.Context, store *LocalStore, self LocalAgent, stdin io.Reader) (any, error) {
-	var in localHookInput
+func readHookInput(stdin io.Reader) (in localHookInput, err error) {
 	raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
-	if err != nil {
-		return nil, err
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return in, err
 	}
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return nil, fmt.Errorf("parse hook input: %w", err)
-		}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return in, fmt.Errorf("parse hook input: %w", err)
 	}
+	return in, nil
+}
+
+// runLocalHook processes one hook invocation and returns the JSON object to write on stdout (or nil).
+func runLocalHook(ctx context.Context, store *LocalStore, self LocalAgent, in localHookInput) (any, error) {
 	event := cmp.Or(in.Event, in.AgyEvent)
 	mailboxes := self.mailboxKeys()
 
@@ -142,24 +145,27 @@ func cmdLocalHook(args []string) error {
 		fmt.Fprintln(os.Stderr, "agent-relay local hook:", err)
 		return nil
 	}
-	self, err := resolveLocalIdentity(*as)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "agent-relay local hook:", err)
-		return nil
-	}
-	stateDir, err := localStateDir(*dir)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "agent-relay local hook:", err)
-		return nil
-	}
-	store, err := OpenLocalStore(stateDir)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "agent-relay local hook:", err)
-		return nil
-	}
-	defer store.Close()
-
-	resp, err := runLocalHook(context.Background(), store, self, os.Stdin)
+	resp, err := func() (any, error) {
+		in, err := readHookInput(os.Stdin)
+		if err != nil {
+			return nil, err
+		}
+		stateDir, err := localStateDir(*dir)
+		if err != nil {
+			return nil, err
+		}
+		store, err := OpenLocalStore(stateDir)
+		if err != nil {
+			return nil, err
+		}
+		defer store.Close()
+		ctx := context.Background()
+		self, err := store.join(ctx, *as, in)
+		if err != nil {
+			return nil, err
+		}
+		return runLocalHook(ctx, store, self, in)
+	}()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "agent-relay local hook:", err)
 		return nil

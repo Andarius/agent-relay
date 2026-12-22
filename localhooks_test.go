@@ -19,7 +19,7 @@ func TestRenameSurvivesMidSession(t *testing.T) {
 	after := LocalAgent{ID: "claude:sess-abc", Name: "evals-scoreboard-price-grids", Alias: "claude-soren-ai", Client: "claude", PID: 409463}
 
 	// Message 1 sent before rename (to old name -> resolved to stable ID).
-	k1, _, _, err := resolveSendTarget("claude-soren-ai", []LocalAgent{before})
+	k1, _, _, err := resolveSendTarget("claude-soren-ai", []LocalAgent{before}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestRenameSurvivesMidSession(t *testing.T) {
 	}
 
 	// Session gets renamed mid-flight; Message 2 sent to new name -> same stable ID.
-	k2, _, _, err := resolveSendTarget("evals-scoreboard-price-grids", []LocalAgent{after})
+	k2, _, _, err := resolveSendTarget("evals-scoreboard-price-grids", []LocalAgent{after}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,6 +46,15 @@ func TestRenameSurvivesMidSession(t *testing.T) {
 	}
 }
 
+func hookInput(t *testing.T, raw string) localHookInput {
+	t.Helper()
+	in, err := readHookInput(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return in
+}
+
 func TestRunLocalHookAcrossClients(t *testing.T) {
 	ctx := context.Background()
 	store, err := OpenLocalStore(t.TempDir())
@@ -57,7 +66,7 @@ func TestRunLocalHookAcrossClients(t *testing.T) {
 	// Claude: UserPromptSubmit injects additionalContext, second call does not repeat notified msg.
 	claude := LocalAgent{ID: "claude:s1", Name: "evals", Client: "claude"}
 	_, _ = store.Send(ctx, "m1", "agy-1", "claude:s1", "hello")
-	resp, err := runLocalHook(ctx, store, claude, strings.NewReader(`{"hook_event_name":"UserPromptSubmit"}`))
+	resp, err := runLocalHook(ctx, store, claude, hookInput(t, `{"hook_event_name":"UserPromptSubmit"}`))
 	if err != nil || resp == nil {
 		t.Fatalf("claude UserPromptSubmit: resp=%v err=%v", resp, err)
 	}
@@ -66,13 +75,13 @@ func TestRunLocalHookAcrossClients(t *testing.T) {
 		t.Fatalf("unexpected claude resp: %s", b)
 	}
 	// Already notified, not yet read -> should not spam again.
-	if resp2, err := runLocalHook(ctx, store, claude, strings.NewReader(`{"hook_event_name":"Stop"}`)); err != nil || resp2 != nil {
+	if resp2, err := runLocalHook(ctx, store, claude, hookInput(t, `{"hook_event_name":"Stop"}`)); err != nil || resp2 != nil {
 		t.Fatalf("expected no duplicate notify, got %v err=%v", resp2, err)
 	}
 
 	// New message while working -> Stop blocks for Claude.
 	_, _ = store.Send(ctx, "m2", "codex-1", "claude:s1", "follow-up")
-	resp, err = runLocalHook(ctx, store, claude, strings.NewReader(`{"hook_event_name":"Stop"}`))
+	resp, err = runLocalHook(ctx, store, claude, hookInput(t, `{"hook_event_name":"Stop"}`))
 	b, _ = json.Marshal(resp)
 	if err != nil || !strings.Contains(string(b), `"decision":"block"`) {
 		t.Fatalf("claude Stop: %s err=%v", b, err)
@@ -81,16 +90,16 @@ func TestRunLocalHookAcrossClients(t *testing.T) {
 	// agy: Stop returns decision=continue, but skips subagent, USER_CANCELED, and continuationActive.
 	agy := LocalAgent{ID: "agy:10:1", Name: "agy-relay", Client: "agy"}
 	_, _ = store.Send(ctx, "m3", "evals", "agy:10:1", "done")
-	if r, _ := runLocalHook(ctx, store, agy, strings.NewReader(`{"hookEventName":"Stop","conversationId":"sub","rootConversationId":"root"}`)); r != nil {
+	if r, _ := runLocalHook(ctx, store, agy, hookInput(t, `{"hookEventName":"Stop","conversationId":"sub","rootConversationId":"root"}`)); r != nil {
 		t.Fatalf("agy subagent Stop should be ignored, got %v", r)
 	}
-	if r, _ := runLocalHook(ctx, store, agy, strings.NewReader(`{"hookEventName":"Stop","terminationReason":"USER_CANCELED"}`)); r != nil {
+	if r, _ := runLocalHook(ctx, store, agy, hookInput(t, `{"hookEventName":"Stop","terminationReason":"USER_CANCELED"}`)); r != nil {
 		t.Fatalf("agy USER_CANCELED should be ignored, got %v", r)
 	}
-	if r, _ := runLocalHook(ctx, store, agy, strings.NewReader(`{"hookEventName":"Stop","continuationActive":true}`)); r != nil {
+	if r, _ := runLocalHook(ctx, store, agy, hookInput(t, `{"hookEventName":"Stop","continuationActive":true}`)); r != nil {
 		t.Fatalf("agy continuationActive should be ignored, got %v", r)
 	}
-	resp, err = runLocalHook(ctx, store, agy, strings.NewReader(`{"hookEventName":"Stop","conversationId":"root","rootConversationId":"root"}`))
+	resp, err = runLocalHook(ctx, store, agy, hookInput(t, `{"hookEventName":"Stop","conversationId":"root","rootConversationId":"root"}`))
 	b, _ = json.Marshal(resp)
 	if err != nil || !strings.Contains(string(b), `"decision":"continue"`) {
 		t.Fatalf("agy Stop: %s err=%v", b, err)
@@ -98,7 +107,7 @@ func TestRunLocalHookAcrossClients(t *testing.T) {
 
 	// agy PreInvocation injects systemMessage.
 	_, _ = store.Send(ctx, "m4", "evals", "agy:10:1", "ping")
-	resp, err = runLocalHook(ctx, store, agy, strings.NewReader(`{"hookEventName":"PreInvocation"}`))
+	resp, err = runLocalHook(ctx, store, agy, hookInput(t, `{"hookEventName":"PreInvocation"}`))
 	b, _ = json.Marshal(resp)
 	if err != nil || !strings.Contains(string(b), `"injectSteps"`) || !strings.Contains(string(b), `"systemMessage"`) {
 		t.Fatalf("agy PreInvocation: %s err=%v", b, err)
@@ -107,7 +116,7 @@ func TestRunLocalHookAcrossClients(t *testing.T) {
 	// Vibe post_agent returns decision=deny.
 	vibe := LocalAgent{ID: "vibe:20:1", Name: "vibe-app", Client: "vibe"}
 	_, _ = store.Send(ctx, "m5", "evals", "vibe:20:1", "check")
-	resp, err = runLocalHook(ctx, store, vibe, strings.NewReader(`{"hook_event_name":"post_agent"}`))
+	resp, err = runLocalHook(ctx, store, vibe, hookInput(t, `{"hook_event_name":"post_agent"}`))
 	b, _ = json.Marshal(resp)
 	if err != nil || !strings.Contains(string(b), `"decision":"deny"`) {
 		t.Fatalf("vibe post_agent: %s err=%v", b, err)
