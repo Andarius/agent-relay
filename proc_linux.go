@@ -20,6 +20,7 @@ var localAgentComms = map[string]string{
 	"codex":   "codex",
 	"agy":     "agy",
 	"vibe-rs": "vibe",
+	"pi":      "pi",
 }
 
 type procStat struct {

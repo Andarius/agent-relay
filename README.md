@@ -61,7 +61,7 @@ API token is saved. `agent-relay setup` opens the same configuration as a local 
 
 ## Local-only mode (no Tailscale, no daemon)
 
-To let Claude Code, Codex, agy and Vibe sessions on the **same machine** message each other over a shared SQLite WAL
+To let Claude Code, Codex, agy, Vibe and pi sessions on the **same machine** message each other over a shared SQLite WAL
 database (no background server, no TCP port, no Tailscale):
 
 ### CLI + skill + hooks (recommended, no MCP)
@@ -77,7 +77,8 @@ agent-relay local watch --once                   # exits on next unread message 
 
 Claude, Codex and agy mailboxes belong to the conversation (`claude:<session>`, `codex:<thread>`, `agy:<conversation>`):
 unread mail survives a restart, a reboot and a rename, and `/resume` brings back the mail of the conversation it opens.
-A Vibe mailbox belongs to its process and ends with it.
+A Vibe or pi mailbox belongs to its process and ends with it. pi has no hooks: it reads its mail when it runs
+`agent-relay local inbox`.
 
 Display names are resolved automatically on Linux (`--as <name>` or `$AGENT_RELAY_NAME` overrides). Agents in the same
 folder get a suffix from their conversation, so a name like `codex-api-402e43` stays valid after a restart, and mail sent
