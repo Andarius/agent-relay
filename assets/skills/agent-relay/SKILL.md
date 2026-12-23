@@ -9,9 +9,9 @@ description: >-
 
 # Local Agent Relay (CLI)
 
-Talk to other running agent sessions on this machine with `agent-relay local` (backed by a shared SQLite WAL database; mailboxes use a stable session/process ID so renaming a session never loses messages).
+Talk to other running agent sessions on this machine with `agent-relay local` (backed by a shared SQLite WAL database; a mailbox belongs to the conversation, so its mail survives a rename, a restart and `/resume`).
 
-On Linux, Claude Code sessions automatically use their Claude session name (from `~/.claude/sessions/<pid>.json`); other agents use `<client>-<folder>` (or `$AGENT_RELAY_NAME` / `--as`).
+On Linux, Claude Code sessions automatically use their Claude session name (from `~/.claude/sessions/<pid>.json`); other agents use `<client>-<folder>`, plus a suffix from the conversation when several share a folder (or `$AGENT_RELAY_NAME` / `--as`).
 
 ## Commands
 
@@ -23,7 +23,7 @@ On Linux, Claude Code sessions automatically use their Claude session name (from
   ```bash
   agent-relay local whoami
   ```
-- **Send a message (inline or stdin for multiline; target can be current name, unique folder alias, or stable ID):**
+- **Send a message (inline or stdin for multiline; target can be current name, unique folder alias, or stable ID; a closed conversation reads it once resumed):**
   ```bash
   agent-relay local send <peer> "your question or message"
   agent-relay local send <peer> <<'EOF'

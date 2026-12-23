@@ -120,10 +120,6 @@ func cmdLocalChannel(args []string) error {
 	as := fs.String("as", "", "local mailbox to announce (default: auto-detected)")
 	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
 	_ = fs.Parse(args)
-	self, err := resolveLocalIdentity(*as)
-	if err != nil {
-		return fmt.Errorf("local channel: %w", err)
-	}
 	stateDir, err := localStateDir(*dir)
 	if err != nil {
 		return err
@@ -133,11 +129,15 @@ func cmdLocalChannel(args []string) error {
 		return err
 	}
 	defer store.Close()
+	self, err := store.join(context.Background(), *as, localHookInput{})
+	if err != nil {
+		return fmt.Errorf("local channel: %w", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// Re-resolve on each poll: /clear or a resume changes the Claude session ID.
 	keys := func() []string {
-		if cur, err := resolveLocalIdentity(*as); err == nil {
+		if cur, err := store.whoAmI(ctx, *as, localHookInput{}); err == nil {
 			return cur.mailboxKeys()
 		}
 		return self.mailboxKeys()

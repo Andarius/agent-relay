@@ -50,7 +50,11 @@ type LocalPeer struct {
 
 func (a LocalAgent) mailboxKeys() []string {
 	var keys []string
-	for _, k := range []string{a.ID, a.Name, a.Alias} {
+	ids := []string{a.ID, a.Name, a.Alias}
+	if !a.server {
+		ids = append(ids, a.procID) // sent before its conversation was known
+	}
+	for _, k := range ids {
 		if k != "" && !slices.Contains(keys, k) {
 			keys = append(keys, k)
 		}
@@ -102,6 +106,13 @@ func OpenLocalStore(dir string) (*LocalStore, error) {
 			pid INTEGER NOT NULL,
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY (name, pid)
+		);
+		CREATE TABLE IF NOT EXISTS local_conversations (
+			id TEXT PRIMARY KEY,
+			proc TEXT NOT NULL,
+			name TEXT NOT NULL,
+			cwd TEXT NOT NULL,
+			seen_at INTEGER NOT NULL
 		);
 	`)
 	if err != nil {
@@ -372,26 +383,6 @@ func localAgentName(explicit, client, cwd string) string {
 	return n
 }
 
-func disambiguateAgents(agents []LocalAgent) []LocalAgent {
-	counts := map[string]int{}
-	for _, a := range agents {
-		counts[a.Name]++
-	}
-	out := make([]LocalAgent, len(agents))
-	for i, a := range agents {
-		if counts[a.Name] > 1 && a.PID > 0 {
-			suffix := "-" + strconv.Itoa(a.PID)
-			prefix := a.Name
-			if maxPrefix := 41 - len(suffix); len(prefix) > maxPrefix {
-				prefix = strings.TrimRight(prefix[:maxPrefix], "-")
-			}
-			a.Name = prefix + suffix
-		}
-		out[i] = a
-	}
-	return out
-}
-
 func resolveLocalIdentity(explicitAs string) (LocalAgent, error) {
 	if explicitAs != "" {
 		if !nameRe.MatchString(explicitAs) {
@@ -415,8 +406,9 @@ func resolveLocalIdentity(explicitAs string) (LocalAgent, error) {
 	return LocalAgent{}, errors.New("could not detect agent identity: pass --as NAME or set $AGENT_RELAY_NAME")
 }
 
-// resolveSendTarget maps a peer name, folder alias, or stable ID to the live agent's stable mailbox ID.
-func resolveSendTarget(target string, scanned []LocalAgent) (recipientKey, displayName string, online bool, err error) {
+// resolveSendTarget maps a peer name, folder alias, or stable ID to the agent's stable mailbox ID: a live one's,
+// else that of a recorded conversation, which reads it once resumed.
+func resolveSendTarget(target string, scanned []LocalAgent, known []conversation) (recipientKey, displayName string, online bool, err error) {
 	for _, a := range scanned {
 		if a.Name == target || (a.ID != "" && a.ID == target) {
 			key := a.ID
@@ -428,7 +420,9 @@ func resolveSendTarget(target string, scanned []LocalAgent) (recipientKey, displ
 	}
 	var aliasMatches []LocalAgent
 	for _, a := range scanned {
-		if a.Alias != "" && a.Alias == target {
+		// a conversation's name used to end with its process ID
+		oldName := a.Client != "" && strings.HasPrefix(target, a.Client+"-") && strings.HasSuffix(target, "-"+strconv.Itoa(a.PID))
+		if oldName || (a.Alias != "" && a.Alias == target) {
 			aliasMatches = append(aliasMatches, a)
 		}
 	}
@@ -447,6 +441,11 @@ func resolveSendTarget(target string, scanned []LocalAgent) (recipientKey, displ
 		}
 		return "", "", false, fmt.Errorf("ambiguous target %q; specify one of: %s", target, strings.Join(names, ", "))
 	}
+	for _, c := range known {
+		if name := c.agent(LocalAgent{}).uniqueName(); target == c.id || target == name {
+			return c.id, name, false, nil
+		}
+	}
 	if !nameRe.MatchString(target) {
 		return "", "", false, fmt.Errorf("invalid target %q: use a peer name from `agent-relay local peers`", target)
 	}
@@ -463,7 +462,7 @@ func discoverLocalPeers(ctx context.Context, store *LocalStore, scanned []LocalA
 		if a.Alias != "" {
 			knownIDs[a.Alias] = true
 		}
-		if (self.PID > 0 && a.PID == self.PID) || (self.ID != "" && a.ID == self.ID) || (self.Name != "" && a.Name == self.Name) {
+		if (self.ID != "" && a.ID == self.ID) || (self.Name != "" && a.Name == self.Name) {
 			continue
 		}
 		byName[a.Name] = LocalPeer{
@@ -667,7 +666,16 @@ func cmdLocalWhoami(args []string) error {
 	as := fs.String("as", "", "override mailbox name")
 	asJSON := fs.Bool("json", false, "output JSON")
 	_ = fs.Parse(args)
-	id, err := resolveLocalIdentity(*as)
+	stateDir, err := localStateDir("")
+	if err != nil {
+		return err
+	}
+	store, err := OpenLocalStore(stateDir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	id, err := store.join(context.Background(), *as, localHookInput{})
 	if err != nil {
 		return err
 	}
@@ -699,13 +707,18 @@ func cmdLocalPeers(args []string, includeSelf bool) error {
 	}
 	defer store.Close()
 
+	ctx := context.Background()
 	var self LocalAgent
 	if !includeSelf {
-		if id, err := resolveLocalIdentity(*as); err == nil {
+		if id, err := store.join(ctx, *as, localHookInput{}); err == nil {
 			self = id
 		}
 	}
-	peers, err := discoverLocalPeers(context.Background(), store, scanRunningAgents(), self)
+	live, err := store.scanLive(ctx)
+	if err != nil {
+		return err
+	}
+	peers, err := discoverLocalPeers(ctx, store, live, self)
 	if err != nil {
 		return err
 	}
@@ -754,21 +767,6 @@ func cmdLocalSend(args []string) error {
 		}
 		body = strings.TrimRight(string(b), "\r\n")
 	}
-	self, err := resolveLocalIdentity(*as)
-	if err != nil {
-		return err
-	}
-	scanned := scanRunningAgents()
-	recipientKey, displayName, online, err := resolveSendTarget(to, scanned)
-	if err != nil {
-		return err
-	}
-	if recipientKey == self.ID || recipientKey == self.Name {
-		return fmt.Errorf("cannot send to self (%s)", self.Name)
-	}
-	if strings.TrimSpace(body) == "" || len(body) > maxBody {
-		return fmt.Errorf("body must be 1..%d chars", maxBody)
-	}
 	stateDir, err := localStateDir(*dir)
 	if err != nil {
 		return err
@@ -780,6 +778,24 @@ func cmdLocalSend(args []string) error {
 	defer store.Close()
 
 	ctx := context.Background()
+	self, err := store.join(ctx, *as, localHookInput{})
+	if err != nil {
+		return err
+	}
+	known, err := store.conversations(ctx)
+	if err != nil {
+		return err
+	}
+	recipientKey, displayName, online, err := resolveSendTarget(to, liveAgents(scanRunningAgents(), known), known)
+	if err != nil {
+		return err
+	}
+	if recipientKey == self.ID || recipientKey == self.Name {
+		return fmt.Errorf("cannot send to self (%s)", self.Name)
+	}
+	if strings.TrimSpace(body) == "" || len(body) > maxBody {
+		return fmt.Errorf("body must be 1..%d chars", maxBody)
+	}
 	id := uuid.NewString()
 	sessOnline, err := store.Send(ctx, id, self.Name, recipientKey, body)
 	if err != nil {
@@ -806,10 +822,6 @@ func cmdLocalInbox(args []string) error {
 	asJSON := fs.Bool("json", false, "output JSON")
 	_ = fs.Parse(args)
 
-	self, err := resolveLocalIdentity(*as)
-	if err != nil {
-		return err
-	}
 	stateDir, err := localStateDir(*dir)
 	if err != nil {
 		return err
@@ -819,11 +831,15 @@ func cmdLocalInbox(args []string) error {
 		return err
 	}
 	defer store.Close()
+	self, err := store.join(context.Background(), *as, localHookInput{})
+	if err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	resolveKeys := func() []string {
-		if cur, err := resolveLocalIdentity(*as); err == nil {
+		if cur, err := store.whoAmI(ctx, *as, localHookInput{}); err == nil {
 			return cur.mailboxKeys()
 		}
 		return self.mailboxKeys()
@@ -886,10 +902,6 @@ func cmdLocalWatch(args []string) error {
 	once := fs.Bool("once", false, "exit after printing the first batch of unread messages")
 	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
 	_ = fs.Parse(args)
-	self, err := resolveLocalIdentity(*as)
-	if err != nil {
-		return err
-	}
 	stateDir, err := localStateDir(*dir)
 	if err != nil {
 		return err
@@ -899,11 +911,15 @@ func cmdLocalWatch(args []string) error {
 		return err
 	}
 	defer store.Close()
+	self, err := store.join(context.Background(), *as, localHookInput{})
+	if err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// Re-resolve mailbox keys on each poll so session renames never drop messages.
 	resolveKeys := func() []string {
-		if cur, err := resolveLocalIdentity(*as); err == nil {
+		if cur, err := store.whoAmI(ctx, *as, localHookInput{}); err == nil {
 			return cur.mailboxKeys()
 		}
 		return self.mailboxKeys()

@@ -8,22 +8,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 )
-
-// LocalAgent is a discovered interactive agent process on this machine.
-type LocalAgent struct {
-	ID     string `json:"id,omitempty"`
-	Name   string `json:"name"`
-	Alias  string `json:"alias,omitempty"`
-	Client string `json:"client,omitempty"`
-	PID    int    `json:"pid,omitempty"`
-	Cwd    string `json:"cwd,omitempty"`
-	Status string `json:"status,omitempty"`
-}
 
 var localAgentComms = map[string]string{
 	"claude":  "claude",
@@ -100,7 +90,9 @@ func isHelperProc(client string, cmdline []string) bool {
 	if client == "claude" && len(cmdline) > 1 && cmdline[1] == "remote-control" {
 		return true
 	}
-	return false
+	// `codex app-server daemon …` manages the server: its updater runs for as long as it does
+	i := slices.Index(cmdline, "app-server")
+	return client == "codex" && i > 0 && i+1 < len(cmdline) && cmdline[i+1] == "daemon"
 }
 
 func readClaudeSessionMeta(sessionsDir string, pid int, procStart string) (claudeSessionMeta, bool) {
@@ -140,7 +132,8 @@ func inspectAgentProc(proc, sessionsDir string, pid int) (LocalAgent, procStat, 
 	if !ok {
 		return LocalAgent{}, st, false
 	}
-	if isHelperProc(client, readProcCmdline(proc, pid)) {
+	cmdline := readProcCmdline(proc, pid)
+	if isHelperProc(client, cmdline) {
 		return LocalAgent{}, st, false
 	}
 	env := readProcEnv(proc, pid)
@@ -181,6 +174,8 @@ func inspectAgentProc(proc, sessionsDir string, pid int) (LocalAgent, procStat, 
 		PID:    pid,
 		Cwd:    cwd,
 		Status: status,
+		procID: fmtProcID(client, pid, st.start),
+		server: client == "codex" && slices.Contains(cmdline, "app-server"),
 	}, st, true
 }
 
@@ -197,16 +192,6 @@ func detectAgentInProc(proc, sessionsDir string, pid int) (LocalAgent, bool) {
 	for cur > 1 {
 		a, st, ok := inspectAgentProc(proc, sessionsDir, cur)
 		if ok {
-			// Disambiguate if another live process shares this display name.
-			uid := -1
-			if proc == "/proc" {
-				uid = os.Getuid()
-			}
-			for _, live := range scanAgentsInProc(proc, sessionsDir, uid) {
-				if live.PID == a.PID {
-					return live, true
-				}
-			}
 			return a, true
 		}
 		if st.ppid <= 1 || st.ppid == cur {
@@ -272,5 +257,5 @@ func scanAgentsInProc(proc, sessionsDir string, uid int) []LocalAgent {
 		}
 	}
 	sort.Slice(agents, func(i, j int) bool { return agents[i].PID < agents[j].PID })
-	return disambiguateAgents(agents)
+	return agents
 }

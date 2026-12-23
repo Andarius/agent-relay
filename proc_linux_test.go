@@ -60,12 +60,15 @@ func TestScanAndDetectAgentsInProc(t *testing.T) {
 	// Helpers that must be skipped
 	writeFakeProc(t, proc, 300, 1, "claude", "/proj/wt-local", []string{"claude", "remote-control"}, nil)
 	writeFakeProc(t, proc, 400, 1, "codex", "/proj/foo", []string{"codex-linux-sandbox", "--foo"}, nil)
+	writeFakeProc(t, proc, 401, 1, "codex", "/proj/foo", []string{"codex", "app-server", "daemon", "pid-update-loop"}, nil)
+	// Codex's shared server, whose conversations are not told apart here
+	writeFakeProc(t, proc, 402, 1, "codex", "/proj/foo", []string{"codex", "-c", "x=1", "app-server", "--listen", "unix://"}, nil)
 	// Explicit AGENT_RELAY_NAME
 	writeFakeProc(t, proc, 500, 1, "codex", "/proj/other", []string{"codex"}, []string{"AGENT_RELAY_NAME=codex-reviewer"})
 
 	agents := scanAgentsInProc(proc, sessions, -1)
-	if len(agents) != 4 {
-		t.Fatalf("agents = %+v, want 4", agents)
+	if len(agents) != 5 {
+		t.Fatalf("agents = %+v, want 5", agents)
 	}
 	if agents[0].Name != "agy-agent-relay" || agents[0].ID != "agy:100:100" {
 		t.Fatalf("agy = %+v", agents[0])
@@ -76,8 +79,11 @@ func TestScanAndDetectAgentsInProc(t *testing.T) {
 	if agents[2].Name != "claude-trame" || agents[2].ID != "claude:201:100" {
 		t.Fatalf("claude stale-meta fallback = %+v", agents[2])
 	}
-	if agents[3].Name != "codex-reviewer" || agents[3].ID != "codex:500:100" {
-		t.Fatalf("codex = %+v", agents[3])
+	if agents[3].PID != 402 || !agents[3].server {
+		t.Fatalf("codex server = %+v", agents[3])
+	}
+	if agents[4].Name != "codex-reviewer" || agents[4].ID != "codex:500:100" || agents[4].server {
+		t.Fatalf("codex = %+v", agents[4])
 	}
 
 	self, ok := detectAgentInProc(proc, sessions, 101)
