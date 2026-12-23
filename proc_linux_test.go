@@ -66,9 +66,12 @@ func TestScanAndDetectAgentsInProc(t *testing.T) {
 	// Explicit AGENT_RELAY_NAME
 	writeFakeProc(t, proc, 500, 1, "codex", "/proj/other", []string{"codex"}, []string{"AGENT_RELAY_NAME=codex-reviewer"})
 
+	// pi shows its process title
+	writeFakeProc(t, proc, 600, 1, "pi", "/proj/api", []string{"pi"}, nil)
+
 	agents := scanAgentsInProc(proc, sessions, -1)
-	if len(agents) != 5 {
-		t.Fatalf("agents = %+v, want 5", agents)
+	if len(agents) != 6 {
+		t.Fatalf("agents = %+v, want 6", agents)
 	}
 	if agents[0].Name != "agy-agent-relay" || agents[0].ID != "agy:100:100" {
 		t.Fatalf("agy = %+v", agents[0])
@@ -84,6 +87,9 @@ func TestScanAndDetectAgentsInProc(t *testing.T) {
 	}
 	if agents[4].Name != "codex-reviewer" || agents[4].ID != "codex:500:100" || agents[4].server {
 		t.Fatalf("codex = %+v", agents[4])
+	}
+	if agents[5].Name != "pi-api" || agents[5].ID != "pi:600:100" || agents[5].Client != "pi" {
+		t.Fatalf("pi = %+v", agents[5])
 	}
 
 	self, ok := detectAgentInProc(proc, sessions, 101)
