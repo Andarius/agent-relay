@@ -19,12 +19,14 @@ type LogMessage struct {
 	CreatedAt  string  `json:"created_at"`
 	ReadAt     *string `json:"read_at"`
 	NotifiedAt *string `json:"notified_at"`
+	Request    bool    `json:"request,omitempty"`
+	ReplyTo    string  `json:"reply_to,omitempty"`
 }
 
 // Log returns the messages sent since `since` (plus every unread one when `unread`), oldest first, at most `limit` (the newest kept).
 func (s *LocalStore) Log(ctx context.Context, since time.Time, limit int, unread bool) ([]LogMessage, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, sender, recipient, body, created_at, read_at, notified_at FROM (
+		SELECT id, sender, recipient, body, created_at, read_at, notified_at, `+requestFields+` FROM (
 			SELECT * FROM local_messages WHERE created_at >= ? OR (? AND read_at IS NULL) ORDER BY created_at DESC, id DESC LIMIT ?
 		) ORDER BY created_at, id`, since.UTC().Format(time.RFC3339), unread, limit)
 	if err != nil {
@@ -34,7 +36,7 @@ func (s *LocalStore) Log(ctx context.Context, since time.Time, limit int, unread
 	var out []LogMessage
 	for rows.Next() {
 		var m LogMessage
-		if err := rows.Scan(&m.ID, &m.FromKey, &m.ToKey, &m.Body, &m.CreatedAt, &m.ReadAt, &m.NotifiedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.FromKey, &m.ToKey, &m.Body, &m.CreatedAt, &m.ReadAt, &m.NotifiedAt, &m.Request, &m.ReplyTo); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -110,6 +112,7 @@ func cmdLocalLog(args []string) error {
 		if m.ReadAt == nil {
 			state = " (unread)"
 		}
+		state += requestLabel(m.Request, m.ReplyTo)
 		line, _, _ := strings.Cut(m.Body, "\n")
 		fmt.Printf("%s  %s → %s%s  %s\n", m.CreatedAt, m.From, m.To, state, line)
 	}

@@ -22,7 +22,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed assets/skills/agent-relay/SKILL.md
@@ -89,7 +90,7 @@ func OpenLocalStore(dir string) (*LocalStore, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`
+	const schema = `
 		CREATE TABLE IF NOT EXISTS local_messages (
 			id TEXT PRIMARY KEY,
 			sender TEXT NOT NULL,
@@ -101,6 +102,16 @@ func OpenLocalStore(dir string) (*LocalStore, error) {
 		);
 		CREATE INDEX IF NOT EXISTS idx_local_messages_inbox
 			ON local_messages(recipient, read_at, created_at);
+		CREATE TABLE IF NOT EXISTS local_requests (
+			request_id TEXT PRIMARY KEY,
+			asker TEXT NOT NULL,
+			claimed_by TEXT,
+			claim_until REAL,
+			attempt INTEGER NOT NULL DEFAULT 0,
+			reply_id TEXT UNIQUE
+		);
+		CREATE INDEX IF NOT EXISTS idx_local_requests_open
+			ON local_requests(asker) WHERE reply_id IS NULL;
 		CREATE TABLE IF NOT EXISTS local_sessions (
 			name TEXT NOT NULL,
 			pid INTEGER NOT NULL,
@@ -114,10 +125,19 @@ func OpenLocalStore(dir string) (*LocalStore, error) {
 			cwd TEXT NOT NULL,
 			seen_at INTEGER NOT NULL
 		);
-	`)
-	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("init local schema: %w", err)
+	`
+	// Concurrent first opens can return SQLITE_BUSY immediately while enabling WAL.
+	for delay := 10 * time.Millisecond; ; delay *= 2 {
+		_, err = db.Exec(schema)
+		if err == nil {
+			break
+		}
+		e, ok := errors.AsType[*sqlite.Error](err)
+		if !ok || e.Code() != sqlite3.SQLITE_BUSY || delay > 80*time.Millisecond {
+			db.Close()
+			return nil, fmt.Errorf("init local schema: %w", err)
+		}
+		time.Sleep(delay)
 	}
 	// Migrate stores created before notified_at existed.
 	_, _ = db.Exec(`ALTER TABLE local_messages ADD COLUMN notified_at TEXT`)
@@ -216,17 +236,18 @@ func (s *LocalStore) ListPeers(ctx context.Context, self string) ([]PeerStatus, 
 	return out, nil
 }
 
+const insertLocalMessage = `INSERT INTO local_messages (id, sender, recipient, body, created_at) VALUES (?, ?, ?, ?, ?)`
+
 func (s *LocalStore) Send(ctx context.Context, id, sender, recipient, body string) (online bool, err error) {
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO local_messages (id, sender, recipient, body, created_at) VALUES (?, ?, ?, ?, ?)`,
-		id, sender, recipient, body, now()); err != nil {
+	if _, err := s.db.ExecContext(ctx, insertLocalMessage, id, sender, recipient, body, now()); err != nil {
 		return false, err
 	}
+	return s.mailboxOnline(ctx, recipient), nil
+}
+
+func (s *LocalStore) mailboxOnline(ctx context.Context, recipient string) bool {
 	alive, err := s.activeSessions(ctx)
-	if err == nil && alive[recipient] {
-		return true, nil
-	}
-	return false, nil
+	return err == nil && alive[recipient]
 }
 
 func recipientClause(recipients []string) (string, []any) {
@@ -254,7 +275,7 @@ func (s *LocalStore) TakeInboxMulti(ctx context.Context, recipients []string, in
 	}
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, sender, body, created_at, read_at IS NULL FROM local_messages WHERE `+where+` ORDER BY created_at LIMIT ?`,
+		`SELECT id, sender, body, created_at, read_at IS NULL, `+requestFields+` FROM local_messages WHERE `+where+` ORDER BY created_at, rowid LIMIT ?`,
 		args...)
 	if err != nil {
 		return nil, err
@@ -264,7 +285,7 @@ func (s *LocalStore) TakeInboxMulti(ctx context.Context, recipients []string, in
 	for rows.Next() {
 		var m Message
 		var isUnread bool
-		if err := rows.Scan(&m.ID, &m.From, &m.Body, &m.ReceivedAt, &isUnread); err != nil {
+		if err := rows.Scan(&m.ID, &m.From, &m.Body, &m.ReceivedAt, &isUnread, &m.Request, &m.ReplyTo); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -317,13 +338,23 @@ func (s *LocalStore) PeekUnread(ctx context.Context, recipient string) ([]Messag
 }
 
 func (s *LocalStore) PeekUnreadMulti(ctx context.Context, recipients []string) ([]Message, error) {
+	return s.peekLocal(ctx, recipients, false)
+}
+
+func (s *LocalStore) peekLocal(ctx context.Context, recipients []string, pending bool) ([]Message, error) {
 	if len(recipients) == 0 {
 		return nil, nil
 	}
 	where, args := recipientClause(recipients)
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, sender, body, created_at FROM local_messages WHERE `+where+` AND read_at IS NULL ORDER BY created_at`,
-		args...)
+	query := `SELECT id, sender, body, created_at FROM local_messages WHERE ` + where + ` AND read_at IS NULL`
+	if pending {
+		query += ` UNION ALL SELECT id, sender, body, created_at FROM local_requests
+			JOIN local_messages ON id = request_id
+			WHERE reply_id IS NULL AND (claim_until IS NULL OR claim_until <= unixepoch('subsec'))
+				AND read_at IS NOT NULL AND ` + where
+		args = append(args, args...)
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY created_at", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -602,8 +633,12 @@ func cmdLocal(args []string) error {
 	const localUsage = `Usage:
   agent-relay local peers [--as NAME] [--json]               list other local agents and their folders
   agent-relay local send [--as NAME] <to> [msg...]           send a message (or read message from stdin)
+  agent-relay local ask [--as NAME] <to> [question...]       send a question and print its request id
+  agent-relay local pending [--as NAME] [--sent] [--json]    list unanswered questions, including those already read
+  agent-relay local claim [--as NAME] [--ttl 30m] <id>       take one request before working on it
+  agent-relay local reply [--attempt N] <id> [answer...]      answer a claimed request (or read from stdin)
   agent-relay local inbox [--as NAME] [--wait N] [--all]     read received messages (optionally wait up to N seconds)
-  agent-relay local watch [--as NAME] [--once]               wait for incoming messages and print a line
+  agent-relay local watch [--as NAME] [--once] [--pending]   watch unread mail, optionally also unclaimed questions
   agent-relay local whoami [--as NAME] [--json]              print this agent's detected name and stable ID
   agent-relay local status [--json]                          list all local agents including self
   agent-relay local log [--since 24h] [--limit N] [--unread] [--json]  list recent messages between local agents
@@ -629,8 +664,10 @@ func cmdLocal(args []string) error {
 		return cmdLocalLog(args[1:])
 	case "channel":
 		return cmdLocalChannel(args[1:])
-	case "send":
-		return cmdLocalSend(args[1:])
+	case "send", "ask", "reply":
+		return cmdLocalSend(args[0], args[1:])
+	case "pending", "claim":
+		return cmdLocalRequests(args[0], args[1:])
 	case "inbox":
 		return cmdLocalInbox(args[1:])
 	case "watch":
@@ -746,15 +783,23 @@ func cmdLocalPeers(args []string, includeSelf bool) error {
 	return nil
 }
 
-func cmdLocalSend(args []string) error {
-	fs := flag.NewFlagSet("local send", flag.ExitOnError)
+func cmdLocalSend(action string, args []string) error {
+	fs := flag.NewFlagSet("local "+action, flag.ExitOnError)
 	as := fs.String("as", "", "override sender mailbox name")
 	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
 	asJSON := fs.Bool("json", false, "output JSON")
+	var attempt int
+	if action == "reply" {
+		fs.IntVar(&attempt, "attempt", 1, "attempt number returned by claim")
+	}
 	_ = fs.Parse(args)
 	rest := fs.Args()
 	if len(rest) == 0 {
-		return errors.New("usage: agent-relay local send [--as NAME] <to> [message...]")
+		target := "<to>"
+		if action == "reply" {
+			target = "<request-id>"
+		}
+		return fmt.Errorf("usage: agent-relay local %s [--as NAME] %s [message...]", action, target)
 	}
 	to := rest[0]
 	var body string
@@ -782,27 +827,49 @@ func cmdLocalSend(args []string) error {
 	if err != nil {
 		return err
 	}
-	known, err := store.conversations(ctx)
-	if err != nil {
-		return err
-	}
-	recipientKey, displayName, online, err := resolveSendTarget(to, liveAgents(scanRunningAgents(), known), known)
-	if err != nil {
-		return err
-	}
-	if recipientKey == self.ID || recipientKey == self.Name {
-		return fmt.Errorf("cannot send to self (%s)", self.Name)
-	}
 	if strings.TrimSpace(body) == "" || len(body) > maxBody {
 		return fmt.Errorf("body must be 1..%d chars", maxBody)
 	}
 	id := uuid.NewString()
-	sessOnline, err := store.Send(ctx, id, self.Name, recipientKey, body)
-	if err != nil {
-		return err
+	var displayName string
+	var online bool
+	if action == "reply" {
+		displayName, err = store.reply(ctx, self, to, id, body, attempt)
+		if err != nil {
+			return err
+		}
+		live, _ := store.scanLive(ctx)
+		online = store.mailboxOnline(ctx, displayName) || slices.ContainsFunc(live, func(a LocalAgent) bool {
+			return a.ID == displayName || a.Name == displayName
+		})
+	} else {
+		known, err := store.conversations(ctx)
+		if err != nil {
+			return err
+		}
+		key, name, live, err := resolveSendTarget(to, liveAgents(scanRunningAgents(), known), known)
+		if err != nil {
+			return err
+		}
+		if key == self.ID || key == self.Name {
+			return fmt.Errorf("cannot send to self (%s)", self.Name)
+		}
+		displayName = name
+		if action == "ask" {
+			if err := store.ask(ctx, self, key, id, body); err != nil {
+				return err
+			}
+			online = live || store.mailboxOnline(ctx, key)
+		} else {
+			delivered, err := store.Send(ctx, id, self.Name, key, body)
+			if err != nil {
+				return err
+			}
+			online = live || delivered
+		}
 	}
 	status := "queued"
-	if online || sessOnline {
+	if online {
 		status = "delivered"
 	}
 	if *asJSON {
@@ -860,31 +927,38 @@ func cmdLocalInbox(args []string) error {
 	}
 	fmt.Println("Note:", untrustedMsg)
 	for _, m := range msgs {
-		fmt.Printf("\n[%s] from %s (id=%s)\n%s\n", m.ReceivedAt, m.From, m.ID, m.Body)
+		fmt.Printf("\n[%s] from %s (id=%s)%s\n%s\n", m.ReceivedAt, m.From, m.ID, requestLabel(m.Request, m.ReplyTo), m.Body)
 	}
 	return nil
 }
 
 func watchLocal(ctx context.Context, store *LocalStore, recipient string, once bool, out io.Writer) error {
-	return watchLocalMulti(ctx, store, func() []string { return []string{recipient} }, once, out)
+	return watchLocalMulti(ctx, store, func() []string { return []string{recipient} }, once, false, out)
 }
 
-func watchLocalMulti(ctx context.Context, store *LocalStore, recipients func() []string, once bool, out io.Writer) error {
+func watchLocalMulti(ctx context.Context, store *LocalStore, recipients func() []string, once, pending bool, out io.Writer) error {
 	seen := map[string]bool{}
 	for {
-		msgs, err := store.PeekUnreadMulti(ctx, recipients())
+		msgs, err := store.peekLocal(ctx, recipients(), pending)
 		if err != nil {
 			return err
 		}
 		found := false
+		current := make(map[string]bool, len(msgs))
 		for _, m := range msgs {
+			current[m.ID] = true
 			if seen[m.ID] {
 				continue
 			}
-			seen[m.ID] = true
 			found = true
-			fmt.Fprintf(out, "relay: new message %s from %s, run: agent-relay local inbox\n", m.ID, m.From)
+			hint := "agent-relay local inbox"
+			if pending {
+				hint += " and agent-relay local pending"
+			}
+			fmt.Fprintf(out, "relay: new message %s from %s, run: %s\n", m.ID, m.From, hint)
 		}
+		// Once a claim expires, the same request needs a new notice.
+		seen = current
 		if once && found {
 			return nil
 		}
@@ -900,6 +974,7 @@ func cmdLocalWatch(args []string) error {
 	fs := flag.NewFlagSet("local watch", flag.ExitOnError)
 	as := fs.String("as", "", "local mailbox to watch (default: auto-detected)")
 	once := fs.Bool("once", false, "exit after printing the first batch of unread messages")
+	pending := fs.Bool("pending", false, "include unclaimed requests even when already read")
 	dir := fs.String("dir", "", "state directory (default ~/.local/share/agent-relay/local)")
 	_ = fs.Parse(args)
 	stateDir, err := localStateDir(*dir)
@@ -924,7 +999,7 @@ func cmdLocalWatch(args []string) error {
 		}
 		return self.mailboxKeys()
 	}
-	return watchLocalMulti(ctx, store, resolveKeys, *once, os.Stdout)
+	return watchLocalMulti(ctx, store, resolveKeys, *once, *pending, os.Stdout)
 }
 
 // Skill install/uninstall

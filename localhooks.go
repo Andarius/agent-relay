@@ -57,7 +57,7 @@ func agyHooksPath() string {
 func hookNotice(senders []string) string {
 	s := slices.Clone(senders)
 	slices.Sort(s)
-	return fmt.Sprintf("agent-relay: %d unread message(s) from %s. Run `agent-relay local inbox` to read them. %s",
+	return fmt.Sprintf("agent-relay: %d unread message(s) from %s. Run `agent-relay local inbox` and `agent-relay local pending` for outstanding requests. %s",
 		len(senders), strings.Join(slices.Compact(s), ", "), untrustedMsg)
 }
 
