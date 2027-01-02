@@ -22,8 +22,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed assets/skills/agent-relay/SKILL.md
@@ -84,63 +82,10 @@ func OpenLocalStore(dir string) (*LocalStore, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, "local.db")
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	db, err := openDatabase(filepath.Join(dir, "local.db"), "local")
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
-	const schema = `
-		CREATE TABLE IF NOT EXISTS local_messages (
-			id TEXT PRIMARY KEY,
-			sender TEXT NOT NULL,
-			recipient TEXT NOT NULL,
-			body TEXT NOT NULL,
-			created_at TEXT NOT NULL,
-			read_at TEXT,
-			notified_at TEXT
-		);
-		CREATE INDEX IF NOT EXISTS idx_local_messages_inbox
-			ON local_messages(recipient, read_at, created_at);
-		CREATE TABLE IF NOT EXISTS local_requests (
-			request_id TEXT PRIMARY KEY,
-			asker TEXT NOT NULL,
-			claimed_by TEXT,
-			claim_until REAL,
-			attempt INTEGER NOT NULL DEFAULT 0,
-			reply_id TEXT UNIQUE
-		);
-		CREATE INDEX IF NOT EXISTS idx_local_requests_open
-			ON local_requests(asker) WHERE reply_id IS NULL;
-		CREATE TABLE IF NOT EXISTS local_sessions (
-			name TEXT NOT NULL,
-			pid INTEGER NOT NULL,
-			updated_at TEXT NOT NULL,
-			PRIMARY KEY (name, pid)
-		);
-		CREATE TABLE IF NOT EXISTS local_conversations (
-			id TEXT PRIMARY KEY,
-			proc TEXT NOT NULL,
-			name TEXT NOT NULL,
-			cwd TEXT NOT NULL,
-			seen_at INTEGER NOT NULL
-		);
-	`
-	// Concurrent first opens can return SQLITE_BUSY immediately while enabling WAL.
-	for delay := 10 * time.Millisecond; ; delay *= 2 {
-		_, err = db.Exec(schema)
-		if err == nil {
-			break
-		}
-		e, ok := errors.AsType[*sqlite.Error](err)
-		if !ok || e.Code() != sqlite3.SQLITE_BUSY || delay > 80*time.Millisecond {
-			db.Close()
-			return nil, fmt.Errorf("init local schema: %w", err)
-		}
-		time.Sleep(delay)
-	}
-	// Migrate stores created before notified_at existed.
-	_, _ = db.Exec(`ALTER TABLE local_messages ADD COLUMN notified_at TEXT`)
 	return &LocalStore{db: db}, nil
 }
 

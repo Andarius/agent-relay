@@ -3,11 +3,8 @@ package main
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"strings"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 // Message is one stored message, incoming or outgoing.
@@ -25,32 +22,9 @@ type Message struct {
 type Store struct{ db *sql.DB }
 
 func OpenStore(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	db, err := openDatabase(path, "relay")
 	if err != nil {
 		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS messages (
-		id TEXT PRIMARY KEY,
-		direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
-		peer TEXT NOT NULL,
-		login TEXT,
-		body TEXT NOT NULL,
-		created_at TEXT NOT NULL,
-		read_at TEXT
-	)`)
-	if err != nil {
-		return nil, fmt.Errorf("init schema: %w", err)
-	}
-	// stores made before messages could be about a card
-	var hasCard int
-	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('messages') WHERE name = 'card'`).Scan(&hasCard); err != nil {
-		return nil, fmt.Errorf("read schema: %w", err)
-	}
-	if hasCard == 0 {
-		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN card TEXT`); err != nil {
-			return nil, fmt.Errorf("add card column: %w", err)
-		}
 	}
 	return &Store{db: db}, nil
 }

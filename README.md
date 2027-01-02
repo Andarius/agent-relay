@@ -145,3 +145,16 @@ Scripted setups: `TS_API_KEY=… agent-relay init --yes --host --handle you --na
 
 `just build` for this machine, `just dist` for release binaries (Linux, macOS, Windows), checksums and `install.sh`.
 `just release v0.1.0` tags, builds and publishes a GitHub release.
+
+### SQLite migrations
+
+The local mailbox (`local.db`) and network relay (`relay.db`) have separate migration histories
+in `migrations/local/` and `migrations/relay/`. Go embeds the SQL in the binary.
+On open, the relay checks `PRAGMA user_version` and applies missing steps in a single transaction.
+It refuses databases written with a newer schema.
+
+Append the next numbered `NNN_description.sql` file to the relevant directory. Keep published
+steps unchanged and leave transaction control and version updates to the runner.
+
+Run `just test` locally. CI runs `go vet ./...` and `go test -race ./...` on pull requests and
+pushes to `main`. Tests use temporary databases for upgrades, rollback and concurrent opens.
