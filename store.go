@@ -17,6 +17,8 @@ type Message struct {
 	Body       string `json:"body"`
 	Card       string `json:"card,omitempty"`
 	ReceivedAt string `json:"received_at"`
+	Request    bool   `json:"request,omitempty"`
+	ReplyTo    string `json:"reply_to,omitempty"`
 }
 
 // Store is the relay's SQLite message log.

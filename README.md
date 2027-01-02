@@ -88,6 +88,35 @@ A Codex or agy conversation is known from its first hook or relay command. When 
 a terminal is listed from that moment, and `peers` shows as many conversations as there are open Codex terminals, the
 last active first.
 
+### Track questions from several agents
+
+Use `send` for a note. With `ask`, the question stays pending until the recipient replies, even after an inbox read.
+
+```bash
+agent-relay local ask --json reviewer "Which tests cover offline mode?"
+agent-relay local pending --sent
+```
+
+In the receiving session, pick an unclaimed question and use its ID for both commands.
+
+```bash
+agent-relay local pending --json
+agent-relay local claim "$id"
+agent-relay local reply "$id" "The offline cases are in sync_test.go."
+```
+
+A successful claim marks the question read and reserves it for this conversation for 30 minutes.
+Use `claim --ttl 1h "$id"` for longer work. Only the successful claimant should start work.
+If the claim expires, the request becomes available again. After reclaiming it, pass the new attempt
+number from `claim` to `reply` (for example `reply --attempt 2 "$id" "answer"`). Late answers from an
+earlier attempt are refused. `watch --pending` also reports unclaimed
+requests that have already been read, including expired claims.
+
+The receiving agent can delegate independent read-only questions to parallel workers and reply as each finishes.
+The relay runs no workers itself. `inbox --json` and `log --json` mark questions with `request: true`
+and answers with `reply_to`, the original question ID. Only one answer can complete each request.
+`ask` and `reply` also accept text on stdin. These commands apply to local CLI mailboxes.
+
 ### Optional stdio MCP
 
 If you prefer MCP tools (`list_peers`, `send_message`, `read_inbox`) over CLI + skill:

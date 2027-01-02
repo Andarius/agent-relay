@@ -37,7 +37,7 @@ Usage:
   agent-relay run [-- CMD ...]   run the relay for one agent session (default CMD: sbx run --name <sandbox>)
   agent-relay serve [--notify URL]  run the relay until interrupted; URL gets each received message id
   agent-relay invite FRIEND ...  create an invite for a friend or another machine of yours (see -h)
-  agent-relay local <cmd>        local-only mode (no daemon, no Tailscale): peers, send, inbox, watch, skill, setup, uninstall
+  agent-relay local <cmd>        local-only mode (no daemon, no Tailscale): peers, send, ask, pending, claim, reply, inbox, watch, skill, setup, uninstall
   agent-relay stdio --as NAME    run a local stdio MCP server for mailbox NAME (spawned by your agent CLI)
   agent-relay uninstall          detach the relay from your agents and forget this machine's identity
 `
