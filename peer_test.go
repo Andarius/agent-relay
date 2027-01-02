@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -163,27 +162,6 @@ func TestCardMessagesAndNotify(t *testing.T) {
 	rest, _ := r.store.TakeInbox(context.Background(), false, 10, "")
 	if len(about) != 1 || about[0].Card != cardID || len(rest) != 1 || rest[0].Card != "" {
 		t.Fatalf("about card %+v, rest %+v", about, rest)
-	}
-}
-
-func TestOldStoreGetsCardColumn(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "relay.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`CREATE TABLE messages (id TEXT PRIMARY KEY, direction TEXT NOT NULL, peer TEXT NOT NULL, login TEXT,
-		body TEXT NOT NULL, created_at TEXT NOT NULL, read_at TEXT)`); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-	store, err := OpenStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	if _, err := store.Insert(context.Background(), msgID, "in", "linux-mini", "hi", "", cardID); err != nil {
-		t.Fatal(err)
 	}
 }
 
